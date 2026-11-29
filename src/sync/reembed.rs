@@ -273,9 +273,7 @@ async fn embed_page(
     let mut images: Vec<ImageInput> = Vec::new();
     let mut slots: Vec<Slot> = Vec::with_capacity(page.len());
     for chunk in page {
-        if embedder.supports_images()
-            && chunk.doc.chunk_type == crate::sync::IMAGE_CHUNK_TYPE
-        {
+        if embedder.supports_images() && chunk.doc.chunk_type == crate::sync::IMAGE_CHUNK_TYPE {
             if let Some(&idx) = image_index_of.get(chunk.doc.content_hash.as_str()) {
                 slots.push(Slot::Image(idx));
                 continue;

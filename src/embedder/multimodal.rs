@@ -59,9 +59,7 @@ pub fn multimodal_options(settings: &EmbedderConfig) -> Result<MultimodalOptions
         device: DeviceSpec::parse(settings.device.as_deref())?,
         dtype: DtypeSpec::parse(settings.dtype.as_deref())?,
         attention: AttentionRequest::parse(settings.attention.as_deref())?,
-        max_length: settings
-            .max_length
-            .unwrap_or(DEFAULT_MULTIMODAL_MAX_LENGTH),
+        max_length: settings.max_length.unwrap_or(DEFAULT_MULTIMODAL_MAX_LENGTH),
         modalities: Some(vec![Modality::Text, Modality::Image]),
         batch_size: settings.batch_size.min(defaults.batch_size),
         max_batch_tokens: settings
@@ -285,9 +283,7 @@ impl ServedMultimodalEmbedder {
             .per_batch_timeout_seconds
             .unwrap_or(settings.timeout_seconds)
             .max(inl_core::device::CPU_BATCH_TIMEOUT.as_secs());
-        let max_length = settings
-            .max_length
-            .unwrap_or(DEFAULT_MULTIMODAL_MAX_LENGTH);
+        let max_length = settings.max_length.unwrap_or(DEFAULT_MULTIMODAL_MAX_LENGTH);
         Ok(Self::new(
             Box::new(local),
             crate::serve::default_state_dir(&instance),

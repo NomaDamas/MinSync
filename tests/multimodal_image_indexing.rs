@@ -218,7 +218,9 @@ async fn text_only_embedder_keeps_ignoring_binary_images() {
     std::fs::write(root.join("photo.png"), b"\x89PNG\r\n\x1a\n\xff\xfe\xfd").unwrap();
 
     let ms = MinSync::new(root.to_path_buf());
-    let mut config = ms.init(false, "native:Qwen/Qwen3-Embedding-0.6B", "line-cdc").unwrap();
+    let mut config = ms
+        .init(false, "native:Qwen/Qwen3-Embedding-0.6B", "line-cdc")
+        .unwrap();
     config.vectorstore.options["dimension"] = toml::Value::Integer(4);
     config.save(&ms.minsync_dir().join("config.toml")).unwrap();
 

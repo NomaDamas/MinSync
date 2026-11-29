@@ -807,8 +807,7 @@ fn serve_multimodal_settings(
         } else {
             format!("native-multimodal:{id}")
         };
-    } else if !settings.id.starts_with("native-multimodal:")
-        && !settings.id.starts_with("native:")
+    } else if !settings.id.starts_with("native-multimodal:") && !settings.id.starts_with("native:")
     {
         settings.id = crate::config::EMBEDDINGGEMMA2_MULTIMODAL_ID.to_string();
     }

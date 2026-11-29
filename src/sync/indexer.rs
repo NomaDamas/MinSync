@@ -857,7 +857,7 @@ async fn commit(
                 .iter()
                 .map(|&index| (&docs_to_embed[index], chunk_in_file[index]))
                 .collect();
-            let mut embeddings = match isolation.as_deref_mut() {
+            let mut embeddings = match isolation {
                 Some(isolation) => {
                     let attempts = if context.embedder.is_deterministic() {
                         1
