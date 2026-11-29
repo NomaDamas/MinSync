@@ -19,6 +19,7 @@ use crate::sparse::SparseEncoder;
 use crate::state::{Cursor, FileLock, Transaction};
 use crate::types::{FileFailure, FileStage, SyncResult};
 use crate::vectorstore::{Filter, VectorStore};
+pub(crate) use indexer::IMAGE_CHUNK_TYPE;
 use indexer::{index_batch, sweep_stale_rows, BatchItem, BatchKind, SyncFileContext};
 use result::{change_path, empty_sync_result};
 use sha2::{Digest, Sha256};
