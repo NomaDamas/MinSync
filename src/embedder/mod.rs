@@ -18,6 +18,22 @@ pub struct ImageInput {
     pub mime: Option<String>,
 }
 
+/// What a [`MediaInput`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+/// One window of an audio or video file, already cut: a short WAV or MP4 that the multimodal
+/// embedder reads as one input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaInput {
+    pub kind: MediaKind,
+    pub bytes: Vec<u8>,
+    pub mime: Option<String>,
+}
+
 #[async_trait]
 pub trait Embedder: Send + Sync {
     fn id(&self) -> &str;
@@ -35,6 +51,21 @@ pub trait Embedder: Send + Sync {
     async fn embed_images(&self, _images: &[ImageInput]) -> Result<Vec<Vec<f32>>> {
         Err(MinSyncError::Embedding(format!(
             "embedder `{}` does not support direct image embeddings",
+            self.id()
+        )))
+    }
+
+    /// True when this embedder maps windows of audio and video into the same dense vector space
+    /// as text (`native-multimodal:google/embeddinggemma-2` with the audio and video towers).
+    fn supports_media(&self, _kind: MediaKind) -> bool {
+        false
+    }
+
+    /// Embed windows of audio or video. Default rejects calls when [`Embedder::supports_media`]
+    /// is false for the kind.
+    async fn embed_media(&self, _media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        Err(MinSyncError::Embedding(format!(
+            "embedder `{}` does not support audio or video embeddings",
             self.id()
         )))
     }
@@ -135,6 +166,15 @@ impl Embedder for DeferredEmbedder {
 
     fn supports_images(&self) -> bool {
         self.config.embedder.id.starts_with("native-multimodal:")
+    }
+
+    fn supports_media(&self, kind: MediaKind) -> bool {
+        self.config.embedder.id.starts_with("native-multimodal:")
+            && multimodal::serves_media(&self.config.embedder, kind)
+    }
+
+    async fn embed_media(&self, media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        create_embedder(&self.config)?.embed_media(media).await
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {

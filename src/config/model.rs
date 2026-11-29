@@ -18,6 +18,14 @@ pub struct Config {
     pub normalize: NormalizeConfig,
     #[serde(default)]
     pub sync: SyncConfig,
+    /// How audio and video files are cut into windows (only used with a multimodal embedder).
+    /// Left out of `config.toml` while it is the default.
+    #[serde(default, skip_serializing_if = "is_default_media")]
+    pub media: crate::media::MediaConfig,
+}
+
+fn is_default_media(media: &crate::media::MediaConfig) -> bool {
+    *media == crate::media::MediaConfig::default()
 }
 
 /// Default for [`SyncConfig::checkpoint_every_files`].
@@ -183,6 +191,11 @@ pub struct EmbedderConfig {
     /// assumed for unknown ones.
     #[serde(default)]
     pub max_length: Option<usize>,
+    /// `native-multimodal:` only: the towers to serve, from `text`, `image`, `video` and `audio`
+    /// (default: all four). Leave `audio` and `video` out to keep audio and video files out of the
+    /// index and the audio tower out of memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modalities: Option<Vec<String>>,
     /// Native embedder only: cap on padded tokens (`inputs x longest input`)
     /// in one forward pass. Keeps a single pass short enough to finish well
     /// inside `per_batch_timeout_seconds` on a loaded machine. Defaults to
@@ -511,6 +524,7 @@ impl Config {
                 attention: None,
                 max_length: None,
                 max_batch_tokens: None,
+                modalities: None,
                 model_cache_dir: None,
             },
             vectorstore: VectorStoreConfig {
@@ -521,6 +535,7 @@ impl Config {
             bm25: Bm25Config::default(),
             normalize: NormalizeConfig::default(),
             sync: SyncConfig::default(),
+            media: crate::media::MediaConfig::default(),
         }
     }
 }

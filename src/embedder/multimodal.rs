@@ -8,7 +8,7 @@
 //! pixels directly.
 
 use crate::config::EmbedderConfig;
-use crate::embedder::{Embedder, ImageInput};
+use crate::embedder::{Embedder, ImageInput, MediaInput, MediaKind};
 use crate::error::{MinSyncError, Result};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -40,8 +40,54 @@ pub(crate) fn parse_multimodal_model_id(id: &str) -> Result<&str> {
     Ok(model)
 }
 
-/// Build `inl-vision` options from `[embedder]`, loading only the text and
-/// image towers so audio/video weights stay untouched.
+/// The towers `[embedder] modalities` names (all four when it is unset). Text is required: it is
+/// the tower the others are pooled by.
+pub(crate) fn configured_modalities(settings: &EmbedderConfig) -> Result<Vec<Modality>> {
+    let Some(names) = &settings.modalities else {
+        return Ok(vec![
+            Modality::Text,
+            Modality::Image,
+            Modality::Video,
+            Modality::Audio,
+        ]);
+    };
+    let mut modalities = Vec::new();
+    for name in names {
+        let modality = match name.trim().to_ascii_lowercase().as_str() {
+            "text" => Modality::Text,
+            "image" => Modality::Image,
+            "video" => Modality::Video,
+            "audio" => Modality::Audio,
+            other => {
+                return Err(MinSyncError::Config(format!(
+                    "[embedder] modalities names `{other}`: use text, image, video or audio"
+                )))
+            }
+        };
+        if !modalities.contains(&modality) {
+            modalities.push(modality);
+        }
+    }
+    if !modalities.contains(&Modality::Text) {
+        return Err(MinSyncError::Config(
+            "[embedder] modalities must include `text`: images, video and audio are pooled by the text tower"
+                .to_string(),
+        ));
+    }
+    Ok(modalities)
+}
+
+/// Whether the configured towers include the one `kind` needs.
+pub(crate) fn serves_media(settings: &EmbedderConfig, kind: MediaKind) -> bool {
+    let wanted = match kind {
+        MediaKind::Audio => Modality::Audio,
+        MediaKind::Video => Modality::Video,
+    };
+    configured_modalities(settings).is_ok_and(|modalities| modalities.contains(&wanted))
+}
+
+/// Build `inl-vision` options from `[embedder]`: the towers `modalities` names (all of them by
+/// default; leave `audio` and `video` out to keep their weights unloaded).
 pub fn multimodal_options(settings: &EmbedderConfig) -> Result<MultimodalOptions> {
     let defaults = MultimodalOptions::default();
     if settings.batch_size == 0 {
@@ -60,7 +106,7 @@ pub fn multimodal_options(settings: &EmbedderConfig) -> Result<MultimodalOptions
         dtype: DtypeSpec::parse(settings.dtype.as_deref())?,
         attention: AttentionRequest::parse(settings.attention.as_deref())?,
         max_length: settings.max_length.unwrap_or(DEFAULT_MULTIMODAL_MAX_LENGTH),
-        modalities: Some(vec![Modality::Text, Modality::Image]),
+        modalities: Some(configured_modalities(settings)?),
         batch_size: settings.batch_size.min(defaults.batch_size),
         max_batch_tokens: settings
             .max_batch_tokens
@@ -83,6 +129,8 @@ pub struct NativeMultimodalEmbedder {
     query_prefix: Option<String>,
     passage_prefix: Option<String>,
     engine: Arc<dyn MultimodalEngine>,
+    /// The media kinds the configured towers can embed.
+    media: Vec<MediaKind>,
 }
 
 impl NativeMultimodalEmbedder {
@@ -97,6 +145,10 @@ impl NativeMultimodalEmbedder {
             query_prefix: settings.query_prefix.clone(),
             passage_prefix: settings.passage_prefix.clone(),
             engine,
+            media: [MediaKind::Audio, MediaKind::Video]
+                .into_iter()
+                .filter(|kind| serves_media(settings, *kind))
+                .collect(),
         })
     }
 
@@ -113,6 +165,7 @@ impl NativeMultimodalEmbedder {
             query_prefix,
             passage_prefix,
             engine,
+            media: vec![MediaKind::Audio, MediaKind::Video],
         }
     }
 
@@ -187,6 +240,36 @@ impl Embedder for NativeMultimodalEmbedder {
                     mime: image.mime.clone(),
                 }],
                 ..MultimodalInput::default()
+            })
+            .collect();
+        Ok(self.engine.embed(inputs).await?)
+    }
+
+    fn supports_media(&self, kind: MediaKind) -> bool {
+        self.media.contains(&kind)
+    }
+
+    async fn embed_media(&self, media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        if media.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inputs = media
+            .iter()
+            .map(|window| {
+                let bytes = MediaBytes {
+                    bytes: window.bytes.clone(),
+                    mime: window.mime.clone(),
+                };
+                match window.kind {
+                    MediaKind::Audio => MultimodalInput {
+                        audios: vec![bytes],
+                        ..MultimodalInput::default()
+                    },
+                    MediaKind::Video => MultimodalInput {
+                        videos: vec![bytes],
+                        ..MultimodalInput::default()
+                    },
+                }
             })
             .collect();
         Ok(self.engine.embed(inputs).await?)
@@ -364,6 +447,43 @@ impl ServedMultimodalEmbedder {
         Some(Ok(vectors))
     }
 
+    async fn embed_media_remote(&self, media: &[MediaInput]) -> Option<Result<Vec<Vec<f32>>>> {
+        let remote = self.remote().await?;
+        let mut vectors = Vec::with_capacity(media.len());
+        // A window is a megabyte or two; a few per request stay well inside the server's body limit.
+        let chunk_size = self.batch_size.min(remote.max_inputs).clamp(1, 2);
+        for batch in media.chunks(chunk_size) {
+            let payload: Vec<serde_json::Value> = batch
+                .iter()
+                .map(|window| {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&window.bytes);
+                    match window.kind {
+                        MediaKind::Audio => serde_json::json!({ "audios": [b64] }),
+                        MediaKind::Video => serde_json::json!({ "videos": [b64] }),
+                    }
+                })
+                .collect();
+            match send_multimodal(remote, &payload).await {
+                Ok(batch_vectors) => vectors.extend(batch_vectors),
+                Err(RemoteError::Gone(reason)) => {
+                    tracing::warn!(%reason, "multimodal serve went away; embedding in-process");
+                    self.gone.store(true, Ordering::Release);
+                    return None;
+                }
+                Err(RemoteError::Failed(MinSyncError::Embedding(message)))
+                    if message.contains("does not accept") =>
+                {
+                    return Some(Err(MinSyncError::Embedding(format!(
+                        "{message}: the running inl/minsync serve was started without that tower; \
+                         restart it with --modalities text,image,video,audio"
+                    ))));
+                }
+                Err(RemoteError::Failed(error)) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(vectors))
+    }
+
     async fn embed_images_remote(&self, images: &[ImageInput]) -> Option<Result<Vec<Vec<f32>>>> {
         let remote = self.remote().await?;
         let mut vectors = Vec::with_capacity(images.len());
@@ -502,6 +622,20 @@ impl Embedder for ServedMultimodalEmbedder {
             None => self.local.embed_images(images).await,
         }
     }
+
+    fn supports_media(&self, kind: MediaKind) -> bool {
+        self.local.supports_media(kind)
+    }
+
+    async fn embed_media(&self, media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        if media.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.embed_media_remote(media).await {
+            Some(result) => result,
+            None => self.local.embed_media(media).await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -573,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn multimodal_options_default_to_text_and_image_modalities_only() {
+    fn multimodal_options_serve_every_tower_unless_the_config_names_fewer() {
         let mut settings = Config::default_for("t").embedder;
         settings.id = "native-multimodal:google/embeddinggemma-2".to_string();
         let options = multimodal_options(&settings).unwrap();
@@ -581,8 +715,182 @@ mod tests {
         assert_eq!(options.max_length, DEFAULT_MULTIMODAL_MAX_LENGTH);
         assert_eq!(
             options.modalities,
-            Some(vec![Modality::Text, Modality::Image])
+            Some(vec![
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio
+            ])
         );
+        assert!(serves_media(&settings, MediaKind::Audio));
+        assert!(serves_media(&settings, MediaKind::Video));
+
+        settings.modalities = Some(vec!["text".into(), "image".into(), "video".into()]);
+        let options = multimodal_options(&settings).unwrap();
+        assert_eq!(
+            options.modalities,
+            Some(vec![Modality::Text, Modality::Image, Modality::Video])
+        );
+        assert!(!serves_media(&settings, MediaKind::Audio));
+        assert!(serves_media(&settings, MediaKind::Video));
+
+        // Text is the tower the others are pooled by; an unknown name is a typo.
+        settings.modalities = Some(vec!["image".into()]);
+        assert!(multimodal_options(&settings).is_err());
+        settings.modalities = Some(vec!["text".into(), "sound".into()]);
+        let error = multimodal_options(&settings).unwrap_err().to_string();
+        assert!(error.contains("sound"), "{error}");
+    }
+
+    /// Echo of what a media request carried: `[3.0 or 4.0, decoded byte count]` for an audio or
+    /// a video input.
+    struct MediaMock;
+
+    impl Respond for MediaMock {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let embeddings: Vec<Vec<f32>> = body["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|input| {
+                    let (tag, b64) = if let Some(b64) = input["audios"][0].as_str() {
+                        (3.0, b64)
+                    } else {
+                        (4.0, input["videos"][0].as_str().unwrap())
+                    };
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap();
+                    vec![tag, decoded.len() as f32]
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "embeddings": embeddings,
+                "model": "google/embeddinggemma-2",
+                "dimensions": 2
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct MediaLocal;
+
+    #[async_trait]
+    impl Embedder for MediaLocal {
+        fn id(&self) -> &str {
+            "google/embeddinggemma-2"
+        }
+
+        fn supports_images(&self) -> bool {
+            true
+        }
+
+        fn supports_media(&self, _kind: MediaKind) -> bool {
+            true
+        }
+
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![0.0, 0.0]).collect())
+        }
+
+        async fn embed_media(&self, media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+            Ok(media.iter().map(|_| vec![9.0, 9.0]).collect())
+        }
+    }
+
+    async fn served_with(
+        server: &MockServer,
+        health_modalities: Value,
+    ) -> (ServedMultimodalEmbedder, tempfile::TempDir) {
+        let addr = server.address();
+        let instance = "google-embeddinggemma-2-multimodal-media-test";
+        Mock::given(method("GET"))
+            .and(path("/health"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "ok", "kind": "multimodal", "model_id": "google/embeddinggemma-2",
+                "dimension": 2, "dtype": "f32", "device": "cpu", "attention": "eager",
+                "max_length": DEFAULT_MULTIMODAL_MAX_LENGTH, "max_inputs": 16,
+                "instance": instance, "pid": 1, "host": addr.ip().to_string(), "port": addr.port(),
+                "url": format!("http://{addr}"), "uptime_seconds": 1, "requests_total": 0,
+                "loaded": true, "build": {"version": "test", "features": []}, "version": "test",
+                "modalities": health_modalities,
+            })))
+            .mount(server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host"), format!("{}\n", addr.ip())).unwrap();
+        std::fs::write(dir.path().join("port"), format!("{}\n", addr.port())).unwrap();
+        let embedder = ServedMultimodalEmbedder::new(
+            Box::new(MediaLocal),
+            dir.path().to_path_buf(),
+            instance.to_string(),
+            None,
+            None,
+            8,
+            Duration::from_secs(10),
+        );
+        (embedder, dir)
+    }
+
+    #[tokio::test]
+    async fn served_multimodal_embedder_sends_audio_and_video_windows_to_the_daemon() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/embed_multimodal"))
+            .respond_with(MediaMock)
+            .mount(&server)
+            .await;
+        let (embedder, _dir) =
+            served_with(&server, json!(["text", "image", "video", "audio"])).await;
+        assert!(embedder.supports_media(MediaKind::Audio));
+        let media = vec![
+            MediaInput {
+                kind: MediaKind::Audio,
+                bytes: vec![1; 10],
+                mime: Some("audio/wav".into()),
+            },
+            MediaInput {
+                kind: MediaKind::Video,
+                bytes: vec![2; 7],
+                mime: Some("video/mp4".into()),
+            },
+            MediaInput {
+                kind: MediaKind::Audio,
+                bytes: vec![3; 5],
+                mime: None,
+            },
+        ];
+        let vectors = embedder.embed_media(&media).await.unwrap();
+        assert_eq!(
+            vectors,
+            vec![vec![3.0, 10.0], vec![4.0, 7.0], vec![3.0, 5.0]]
+        );
+        assert!(embedder.embed_media(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_the_audio_tower_is_named_in_the_error() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/embed_multimodal"))
+            .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+                "error": "input 0: this engine does not accept audio inputs"
+            })))
+            .mount(&server)
+            .await;
+        let (embedder, _dir) = served_with(&server, json!(["text", "image"])).await;
+        let error = embedder
+            .embed_media(&[MediaInput {
+                kind: MediaKind::Audio,
+                bytes: vec![1; 4],
+                mime: None,
+            }])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("audio"), "{error}");
+        assert!(error.contains("--modalities"), "{error}");
     }
 
     #[tokio::test]

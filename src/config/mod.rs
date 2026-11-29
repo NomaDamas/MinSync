@@ -38,6 +38,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_media_section_is_optional_validated_and_not_written_while_default() {
+        let config = Config::default_for("12345678-1234-4234-9234-123456789abc");
+        assert_eq!(config.media, crate::media::MediaConfig::default());
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(!text.contains("[media]"), "{text}");
+        let with = format!("{text}\n[media]\nwindow_seconds = 20\noverlap_seconds = 2\n");
+        let parsed: Config = toml::from_str(&with).unwrap();
+        assert_eq!(parsed.media.window_seconds, 20);
+        assert_eq!(parsed.media.overlap_seconds, 2);
+        assert_eq!(parsed.media.max_windows, crate::media::DEFAULT_MAX_WINDOWS);
+        assert!(toml::to_string_pretty(&parsed).unwrap().contains("[media]"));
+        let typo = format!("{text}\n[media]\nwindow_second = 20\n");
+        assert!(toml::from_str::<Config>(&typo).is_err());
+    }
+
+    #[test]
     fn test_config_default_for() {
         let config = Config::default_for("12345678-1234-4234-9234-123456789abc");
 

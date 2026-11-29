@@ -13,7 +13,7 @@ MinSync는 텍스트 파일을 위한 manifest 기반 증분 벡터 데이터베
 - **Crash-safe state**: 모든 처리가 끝난 뒤에만 cursor를 전진시킵니다.
 - **결정적 chunk ID**: ID는 source, path, schema, content hash, duplicate index에서 파생됩니다.
 - **Rust native**: chonkie-core chunking이 내장된 단일 CLI입니다.
-- **Text-only 설계**: PDF, DOCX, XLSX, 이미지 등 binary format은 MinSync가 추출하지 않으므로 empty로 취급됩니다. `.minsyncignore`에 추가하세요.
+- **Text-only 설계**: PDF, DOCX, XLSX 등 binary format은 MinSync가 추출하지 않으므로 empty로 취급됩니다. `.minsyncignore`에 추가하세요. 예외는 multimodal embedder(`native-multimodal:google/embeddinggemma-2`)로, 이미지는 그대로, 오디오와 비디오는 시간 구간(window)으로 잘라 직접 임베딩합니다(README "Images, audio and video" 참고).
 
 ## 설치
 

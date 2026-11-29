@@ -13,7 +13,7 @@ MinSync is a manifest-based incremental vector database indexing CLI for text fi
 - **Crash-safe state**: cursor updates happen only after processing completes.
 - **Deterministic chunk IDs**: IDs derive from source, path, schema, content hash, and duplicate index.
 - **Rust native**: a single CLI with chonkie-core chunking built in.
-- **Text-only by design**: PDF, DOCX, XLSX, images, and other binary formats are treated as empty because MinSync does no extraction. Add them to `.minsyncignore`.
+- **Text-only by design**: PDF, DOCX, XLSX, and other binary formats are treated as empty because MinSync does no extraction. Add them to `.minsyncignore`. The one exception is a multimodal embedder, which also indexes images, audio and video directly ([below](#images-audio-and-video)).
 
 ## Contents
 
@@ -589,6 +589,47 @@ The first `minsync sync` after upgrading automatically drops the old full-text
 sparse vectors for every existing chunk. Dense vectors are untouched and not
 recomputed, and no `--full` is needed. A read-only `minsync query` on an
 un-migrated index fails with a message to run `minsync sync` once to migrate.
+
+## Images, audio and video
+
+With `[embedder] id = "native-multimodal:google/embeddinggemma-2"` MinSync also indexes
+media files directly, into the same 768-d space as text, so a text query finds them:
+
+| Files | Becomes |
+|---|---|
+| `.png` `.jpg` `.jpeg` `.webp` | one row (`chunk_type = "image"`) |
+| `.mp3` `.m4a` `.wav` `.flac` `.ogg` `.opus` `.aac` | one row per time window (`"audio"`) |
+| `.mp4` `.m4v` `.mov` `.mkv` `.webm` | one row per time window (`"video"`) |
+
+The model reads at most 30 s of audio, or 32 video frames, per input, so a long recording is cut
+into overlapping windows and each window is a row of its own. A row's `heading_path` is
+`path#t=START,END` in seconds (the W3C media fragment form), so a hit says which part of the file
+matched: `talk.mp3#t=25,55`. Rows have no text, like image rows, so file names never skew
+the sparse side. Windows are cut with `ffmpeg` just before they are embedded, a few at a time;
+without `ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`) audio and video files are ignored, as
+they were before, with a warning.
+
+```toml
+[media]            # optional; these are the defaults
+window_seconds = 30    # 1..=30
+overlap_seconds = 5    # shared by neighbouring windows, so a boundary is whole in one of them
+max_windows = 480      # a longer file is indexed up to here, with a warning
+
+[embedder]
+# modalities = ["text", "image", "video", "audio"]   # leave audio/video out to skip them
+```
+
+Indexing is incremental per file, as for text: an unchanged file costs nothing (its hash is in
+the manifest) and a changed file is cut and embedded again from the start, its old windows removed
+once the new ones are in. A window's identity is the file's hash plus how it was cut, so identical
+files share their window vectors, and a window already in the store is not embedded twice if a
+sync was interrupted and resumes. After changing `[media]`, run `minsync sync --full` to re-cut
+files that did not change. Files over `[sync] max_file_bytes` (64 MiB) are skipped with a size
+error: raise it for long videos. Only the picture of a video is embedded, not its sound.
+
+Audio and video need the audio and video towers of the embedder: the in-process embedder loads
+them by default (`modalities`), and a running `inl serve --multimodal` must have been started with
+them (`--modalities text,image,video,audio`; audio on the Apple Neural Engine needs inl >= 0.4).
 
 ## Skipped files
 
