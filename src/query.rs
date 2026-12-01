@@ -314,6 +314,10 @@ enum Channel {
     Bm25,
 }
 
+fn is_dense_only_chunk_type(chunk_type: &str) -> bool {
+    matches!(chunk_type, "image" | "audio" | "video")
+}
+
 fn fuse_rankings(
     vector_hits: Option<Vec<QueryHit>>,
     sparse_hits: Option<Vec<QueryHit>>,
@@ -323,6 +327,21 @@ fn fuse_rankings(
     use std::collections::HashMap;
 
     const RRF_K: f32 = 60.0;
+    // Count how many retrieval channels actually returned candidates for this query.
+    // Direct multimodal media rows (`chunk_type` in `image | audio | video`) intentionally store
+    // empty text and empty sparse vectors so filenames cannot skew hybrid search; they are
+    // structurally eligible only in `Channel::Vector`. Without eligible-channel scaling, even
+    // Vector #1 (`1/61`) loses to a mediocre text chunk at Vector #60 + Sparse #60 (`2/120`).
+    let active_channels = [
+        vector_hits.as_ref().is_some_and(|hits| !hits.is_empty()),
+        sparse_hits.as_ref().is_some_and(|hits| !hits.is_empty()),
+        bm25_hits.as_ref().is_some_and(|hits| !hits.is_empty()),
+    ]
+    .into_iter()
+    .filter(|&present| present)
+    .count()
+    .max(1) as f32;
+
     let mut fused: HashMap<String, FusedHit> = HashMap::new();
     for (channel, hits) in [
         (Channel::Vector, vector_hits),
@@ -365,6 +384,17 @@ fn fuse_rankings(
                     };
                     fused.insert(entry.hit.doc_id.clone(), entry);
                 }
+            }
+        }
+    }
+    if active_channels > 1.0 {
+        for entry in fused.values_mut() {
+            if is_dense_only_chunk_type(&entry.hit.chunk_type)
+                && entry.vector_rank.is_some()
+                && entry.sparse_rank.is_none()
+                && entry.bm25_rank.is_none()
+            {
+                entry.hit.score *= active_channels;
             }
         }
     }
@@ -1233,5 +1263,177 @@ mod tests {
             + 1.0 / (60.0 + both_hit.sparse_rank.unwrap() as f32)
             + 1.0 / (60.0 + both_hit.bm25_rank.unwrap() as f32);
         assert!((both_hit.score - expected_rrf).abs() < 1e-6);
+    }
+
+    fn make_hit(id: &str, chunk_type: &str, score: f32) -> QueryHit {
+        QueryHit {
+            doc_id: id.to_string(),
+            path: if chunk_type == "image" {
+                format!("{id}.png")
+            } else {
+                format!("{id}.md")
+            },
+            heading_path: String::new(),
+            chunk_type: chunk_type.to_string(),
+            text: if chunk_type == "image" {
+                String::new()
+            } else {
+                format!("body of {id}")
+            },
+            score,
+            content_hash: format!("h-{id}"),
+        }
+    }
+
+    #[test]
+    fn fuse_rankings_normalizes_single_channel_image_hits_in_2channel_hybrid() {
+        // Rank #1 visual match vs 60 mediocre text hits present in both vector and sparse.
+        let mut vector_hits = vec![make_hit("passport_img", "image", 0.92)];
+        let mut sparse_hits = Vec::new();
+        for i in 1..=60 {
+            let id = format!("txt_{i:02}");
+            vector_hits.push(make_hit(&id, "text", 0.50 - i as f32 * 0.001));
+            sparse_hits.push(make_hit(&id, "text", 5.0 - i as f32 * 0.05));
+        }
+
+        let fused = fuse_rankings(Some(vector_hits), Some(sparse_hits), None, 10);
+        assert_eq!(
+            fused[0].hit.doc_id, "passport_img",
+            "vector rank #1 image must not be starved below vector#60+sparse#60 text hits"
+        );
+        let expected_img = 2.0 / 61.0;
+        assert!((fused[0].hit.score - expected_img).abs() < 1e-6);
+        assert_eq!(fused[0].vector_rank, Some(1));
+        assert_eq!(fused[0].sparse_rank, None);
+
+        // Text chunk RRF scores remain exact unscaled sums across both channels.
+        let txt1 = fused
+            .iter()
+            .find(|h| h.hit.doc_id == "txt_01")
+            .expect("txt_01 present");
+        let expected_txt1 = 1.0 / 62.0 + 1.0 / 61.0;
+        assert!((txt1.hit.score - expected_txt1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fuse_rankings_normalizes_single_channel_image_hits_in_3channel_hybrid() {
+        let vector_hits = vec![
+            make_hit("cat_img", "image", 0.91),
+            make_hit("txt_a", "text", 0.80),
+            make_hit("txt_b", "text", 0.70),
+        ];
+        let sparse_hits = vec![
+            make_hit("txt_b", "text", 8.0),
+            make_hit("txt_a", "text", 7.0),
+        ];
+        let bm25_hits = vec![
+            make_hit("txt_b", "text", 6.0),
+            make_hit("txt_a", "text", 5.0),
+        ];
+
+        let fused = fuse_rankings(Some(vector_hits), Some(sparse_hits), Some(bm25_hits), 5);
+        let img = fused
+            .iter()
+            .find(|h| h.hit.doc_id == "cat_img")
+            .expect("cat_img present");
+        assert!((img.hit.score - 3.0 / 61.0).abs() < 1e-6);
+        assert_eq!(fused[0].hit.doc_id, "cat_img");
+    }
+
+    #[test]
+    fn fuse_rankings_normalizes_audio_and_video_dense_only_hits_too() {
+        let vector_hits = vec![
+            make_hit("clip_v", "video", 0.93),
+            make_hit("clip_a", "audio", 0.91),
+            make_hit("txt_0", "text", 0.82),
+            make_hit("txt_1", "text", 0.80),
+        ];
+        let sparse_hits = vec![
+            make_hit("txt_1", "text", 9.0),
+            make_hit("txt_0", "text", 8.0),
+        ];
+        let fused = fuse_rankings(Some(vector_hits), Some(sparse_hits), None, 5);
+        assert_eq!(fused[0].hit.doc_id, "clip_v");
+        assert_eq!(fused[1].hit.doc_id, "clip_a");
+        assert!((fused[0].hit.score - 2.0 / 61.0).abs() < 1e-6);
+        assert!((fused[1].hit.score - 2.0 / 62.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fuse_rankings_does_not_boost_image_when_other_channels_return_empty() {
+        let vector_hits = vec![
+            make_hit("txt_1", "text", 0.95),
+            make_hit("img_2", "image", 0.80),
+        ];
+        // Sparse returned no hits (empty vec) -> only 1 active channel contributed.
+        let fused = fuse_rankings(Some(vector_hits), Some(Vec::new()), None, 5);
+        assert_eq!(fused[0].hit.doc_id, "txt_1");
+        assert_eq!(fused[1].hit.doc_id, "img_2");
+        assert!((fused[0].hit.score - 1.0 / 61.0).abs() < 1e-6);
+        assert!((fused[1].hit.score - 1.0 / 62.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn hybrid_query_ranks_vector_top_image_fairly_alongside_text_docs() {
+        let dir = tempfile::tempdir().unwrap();
+        write_query_state(&dir, "source-1");
+        let minsync_dir = dir.path().join(".minsync");
+
+        let mut store = InMemoryStore::new();
+        // Image matches query vector [1, 0, 0, 0] ("search text") perfectly, with empty text/sparse.
+        let img_doc = Document {
+            id: "img_match".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: String::new(),
+            source_id: "source-1".to_string(),
+            path: "passport.png".to_string(),
+            chunk_schema_id: "image-v1".to_string(),
+            chunk_type: "image".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-img".to_string(),
+            seen_token: "t".to_string(),
+        };
+        // Text doc matches query weakly in vector ([0.7, 0.7, 0, 0]) and matches in sparse.
+        let txt_doc = Document {
+            id: "txt_mid".to_string(),
+            embedding: vec![0.7, 0.7, 0.0, 0.0],
+            text: "search text form".to_string(),
+            source_id: "source-1".to_string(),
+            path: "form.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-txt".to_string(),
+            seen_token: "t".to_string(),
+        };
+        store.upsert(&[img_doc, txt_doc]).unwrap();
+        store
+            .set_sparse(
+                "fake/sparse",
+                &[
+                    ("img_match".to_string(), SparseVector::default()),
+                    ("txt_mid".to_string(), term_vector("search text").unwrap()),
+                ],
+            )
+            .unwrap();
+
+        let encoder = FakeSparse("fake/sparse");
+        let results = query(
+            &minsync_dir,
+            "search text",
+            5,
+            &MockEmbedder,
+            Some(&encoder),
+            &store,
+            None,
+            QueryMode::Hybrid,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].doc_id, "img_match");
+        assert_eq!(results[0].vector_rank, Some(1));
+        assert_eq!(results[0].sparse_rank, None);
     }
 }
