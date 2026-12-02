@@ -266,13 +266,40 @@ async fn embed_page(
     enum Slot {
         Text(usize),
         Image(usize),
+        Media(usize),
     }
     let mut text_index_of: HashMap<&str, usize> = HashMap::new();
     let mut image_index_of: HashMap<&str, usize> = HashMap::new();
     let mut texts: Vec<String> = Vec::new();
     let mut images: Vec<ImageInput> = Vec::new();
+    let mut media_index_of: HashMap<&str, usize> = HashMap::new();
+    let mut media_windows: Vec<(std::path::PathBuf, crate::media::MediaWindow)> = Vec::new();
     let mut slots: Vec<Slot> = Vec::with_capacity(page.len());
     for chunk in page {
+        // An audio or video window: its file and span are in the row's path and heading.
+        if let Some(kind) = crate::media::kind_for_chunk_type(&chunk.doc.chunk_type) {
+            if embedder.supports_media(kind) {
+                if let Some(&idx) = media_index_of.get(chunk.doc.content_hash.as_str()) {
+                    slots.push(Slot::Media(idx));
+                    continue;
+                }
+                let (_, window) = crate::media::parse_window_heading(&chunk.doc.heading_path)
+                    .ok_or_else(|| {
+                        MinSyncError::Embedding(format!(
+                            "{}: `{}` is not a media window heading (path#t=START,END)",
+                            chunk.doc.path, chunk.doc.heading_path
+                        ))
+                    })?;
+                let idx = media_windows.len();
+                media_windows.push((
+                    root.join(&chunk.doc.path),
+                    crate::media::MediaWindow { kind, window },
+                ));
+                media_index_of.insert(chunk.doc.content_hash.as_str(), idx);
+                slots.push(Slot::Media(idx));
+                continue;
+            }
+        }
         if embedder.supports_images() && chunk.doc.chunk_type == crate::sync::IMAGE_CHUNK_TYPE {
             if let Some(&idx) = image_index_of.get(chunk.doc.content_hash.as_str()) {
                 slots.push(Slot::Image(idx));
@@ -336,11 +363,39 @@ async fn embed_page(
         vectors
     };
 
+    // Windows are cut and embedded a few at a time, as the indexer does.
+    let mut media_vectors: Vec<Vec<f32>> = Vec::with_capacity(media_windows.len());
+    for group in media_windows.chunks(4) {
+        let mut inputs = Vec::with_capacity(group.len());
+        for (path, window) in group {
+            let (path, window) = (path.clone(), window.clone());
+            inputs.push(
+                tokio::task::spawn_blocking(move || crate::media::cut_window(&path, &window))
+                    .await
+                    .map_err(|error| {
+                        MinSyncError::Embedding(format!("media cut task failed: {error}"))
+                    })??,
+            );
+        }
+        let vectors = embedder.embed_media(&inputs).await?;
+        if vectors.len() != inputs.len() {
+            return Err(MinSyncError::Embedding(format!(
+                "expected {} media embeddings, got {}",
+                inputs.len(),
+                vectors.len()
+            )));
+        }
+        outcome.texts += inputs.len();
+        outcome.api_calls += 1;
+        media_vectors.extend(vectors);
+    }
+
     Ok(slots
         .into_iter()
         .map(|slot| match slot {
             Slot::Text(idx) => text_vectors[idx].clone(),
             Slot::Image(idx) => image_vectors[idx].clone(),
+            Slot::Media(idx) => media_vectors[idx].clone(),
         })
         .collect())
 }
@@ -408,6 +463,113 @@ mod tests {
                 .map(|text| vec![text.len() as f32, self.salt])
                 .collect())
         }
+    }
+
+    /// A multimodal embedder that tags what it was given: `[kind, bytes]` per media window and
+    /// `[0, text length]` per text.
+    struct MediaFake {
+        windows: Mutex<Vec<(crate::embedder::MediaKind, usize)>>,
+        texts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Embedder for MediaFake {
+        fn id(&self) -> &str {
+            "media-fake"
+        }
+        fn supports_media(&self, _kind: crate::embedder::MediaKind) -> bool {
+            true
+        }
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            self.texts.fetch_add(texts.len(), Ordering::SeqCst);
+            Ok(texts.iter().map(|t| vec![0.0, t.len() as f32]).collect())
+        }
+        async fn embed_media(
+            &self,
+            media: &[crate::embedder::MediaInput],
+        ) -> Result<Vec<Vec<f32>>> {
+            let mut seen = self.windows.lock().unwrap();
+            Ok(media
+                .iter()
+                .map(|window| {
+                    seen.push((window.kind, window.bytes.len()));
+                    vec![1.0, window.bytes.len() as f32]
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_cuts_media_windows_again_from_the_file_and_the_heading() {
+        if !crate::media::tools_available() {
+            eprintln!("skipping: ffmpeg/ffprobe not found");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("a.mp3");
+        let status = std::process::Command::new(crate::media::ffmpeg_binary())
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=330:duration=20",
+            ])
+            .arg(&tone)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let media_doc = |id: &str, heading: &str, hash: &str| Document {
+            path: "a.mp3".to_string(),
+            chunk_type: "audio".to_string(),
+            heading_path: heading.to_string(),
+            text: String::new(),
+            ..doc(id, "", hash)
+        };
+        let page = vec![
+            StoredChunk {
+                doc: media_doc("m1", "a.mp3#t=0,10", "w1"),
+                sparse: None,
+            },
+            StoredChunk {
+                doc: media_doc("m2", "a.mp3#t=5,15", "w2"),
+                sparse: None,
+            },
+            // The same window as m1 (same content hash): embedded once.
+            StoredChunk {
+                doc: media_doc("m3", "a.mp3#t=0,10", "w1"),
+                sparse: None,
+            },
+            StoredChunk {
+                doc: doc("t1", "some text", "h-text"),
+                sparse: None,
+            },
+        ];
+        let embedder = MediaFake {
+            windows: Mutex::new(Vec::new()),
+            texts: AtomicUsize::new(0),
+        };
+        let mut config = config(2);
+        config.embedder.id = "native-multimodal:google/embeddinggemma-2".to_string();
+        let mut outcome = Reembedded::default();
+        let vectors = embed_page(dir.path(), &config, &embedder, &page, &mut outcome)
+            .await
+            .unwrap();
+        assert_eq!(vectors.len(), 4);
+        // 10 s of 16 kHz mono 16-bit is about 320 000 bytes of samples.
+        assert_eq!(vectors[0][0], 1.0);
+        assert!(
+            (310_000.0..=330_000.0).contains(&vectors[0][1]),
+            "{:?}",
+            vectors[0]
+        );
+        assert_eq!(vectors[0], vectors[2]);
+        assert_eq!(vectors[1][0], 1.0);
+        assert_eq!(embedder.windows.lock().unwrap().len(), 2);
+        assert_eq!(embedder.texts.load(Ordering::SeqCst), 1);
+        assert_eq!(vectors[3], vec![0.0, "some text".len() as f32]);
     }
 
     fn doc(id: &str, text: &str, hash: &str) -> Document {

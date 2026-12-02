@@ -50,6 +50,14 @@ pub(super) fn expected_doc_ids(
             0,
         )]);
     }
+    if let Some(kind) = crate::media::media_kind_for_path(path) {
+        if config.embedder.id.starts_with("native-multimodal:")
+            && crate::embedder::multimodal::serves_media(&config.embedder, kind)
+            && crate::media::tools_available()
+        {
+            return expected_media_doc_ids(root, path, kind, config, chunker);
+        }
+    }
     let raw_text = match read_text_file(&root.join(path), config.sync.max_file_bytes) {
         Ok(text) => text,
         Err(ReadTextError::TooLarge { size, limit }) => {
@@ -67,6 +75,46 @@ pub(super) fn expected_doc_ids(
             .map(|(doc_id, _content_hash)| doc_id)
             .collect(),
     )
+}
+
+/// The doc ids of an audio or video file's windows, as `sync` would make them.
+fn expected_media_doc_ids(
+    root: &Path,
+    path: &str,
+    kind: crate::embedder::MediaKind,
+    config: &Config,
+    chunker: &dyn Chunker,
+) -> Result<Vec<String>> {
+    let file = root.join(path);
+    let metadata = std::fs::metadata(&file)?;
+    if let Some(message) =
+        crate::file_size::size_guard_error(metadata.len(), config.sync.max_file_bytes)
+    {
+        return Err(MinSyncError::Manifest(message));
+    }
+    if metadata.len() == 0 {
+        return Ok(Vec::new());
+    }
+    config.media.validate()?;
+    let file_hash = crate::media::hash_file(&file)?;
+    let duration_ms = crate::media::probe_duration_ms(&file)?;
+    let (windows, _) = crate::media::plan_windows(duration_ms, &config.media);
+    let chunk_type = crate::media::chunk_type_for(kind);
+    Ok(windows
+        .into_iter()
+        .map(|window| {
+            let content_hash =
+                crate::media::window_content_hash(&file_hash, kind, &config.media, window);
+            compute_doc_id(
+                &config.source_id,
+                path,
+                chunker.schema_id(),
+                chunk_type,
+                &content_hash,
+                0,
+            )
+        })
+        .collect())
 }
 
 #[cfg(test)]

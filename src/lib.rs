@@ -11,6 +11,7 @@ pub mod hardware;
 pub mod id;
 pub mod incremental;
 pub mod manifest;
+pub mod media;
 pub mod normalize;
 pub mod query;
 pub mod serve;
