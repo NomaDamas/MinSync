@@ -156,6 +156,9 @@ fn dense_engine(settings: &EmbedderConfig, model: &str) -> Result<(Arc<dyn Dense
                 "the Apple Neural Engine needs an Apple silicon Mac".to_string(),
             ))
         }
+        Backend::Ort => Err(MinSyncError::Config(
+            "the ONNX Runtime backend serves sparse (SPLADE) models only".to_string(),
+        )),
     }
 }
 
@@ -377,16 +380,60 @@ mod tests {
 pub enum Backend {
     Candle,
     Ane,
+    Ort,
+}
+
+#[cfg(all(target_os = "windows", feature = "ort"))]
+fn has_exported_onnx_graph(model: &str) -> bool {
+    let dir = std::path::Path::new(model);
+    dir.is_dir()
+        && ["model.fp16.onnx", "model.int8.onnx", "model.fp32.onnx"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
 }
 
 /// The engine `model` runs on, as `sparse` or dense, for these settings; an
-/// error when `device = "ane"` was asked for but cannot be honoured.
+/// error when `device = "ane"` or `device = "ort"` / `"directml"` was asked for
+/// but cannot be honoured.
 pub fn resolve_backend(
     model: &str,
     sparse: bool,
     device: Option<&str>,
     dtype: Option<&str>,
 ) -> Result<Backend> {
+    let normalized_device = device.map(|d| d.trim().to_ascii_lowercase());
+    if matches!(
+        normalized_device.as_deref(),
+        Some("ort") | Some("directml") | Some("dml")
+    ) {
+        if !sparse {
+            return Err(MinSyncError::Config(format!(
+                "device {:?} serves sparse (SPLADE) models only",
+                device.unwrap_or("ort")
+            )));
+        }
+        if !cfg!(feature = "ort") {
+            return Err(MinSyncError::Config(format!(
+                "device {:?} requires building minsync with the `ort` feature",
+                device.unwrap_or("ort")
+            )));
+        }
+        return Ok(Backend::Ort);
+    }
+    #[cfg(all(target_os = "windows", feature = "ort"))]
+    {
+        let ort_dtype_ok = matches!(
+            dtype.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
+            None | Some("" | "auto" | "f16" | "fp16" | "int8" | "i8" | "f32" | "fp32")
+        );
+        if sparse
+            && matches!(normalized_device.as_deref(), None | Some("" | "auto"))
+            && ort_dtype_ok
+            && has_exported_onnx_graph(model)
+        {
+            return Ok(Backend::Ort);
+        }
+    }
     let package =
         inl_ane::known_package(model).filter(|package| package.family.is_sparse() == sparse);
     let fp16_ok = matches!(dtype, None | Some("auto" | "f16"));
@@ -491,6 +538,32 @@ mod backend_tests {
         let wrong_kind = resolve_backend(QWEN, true, Some("ane"), None).unwrap_err();
         for error in [bad_dtype, unknown, wrong_kind] {
             assert!(matches!(error, MinSyncError::Config(_)), "{error:?}");
+        }
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn device_ort_and_directml_select_ort_for_sparse_and_reject_dense() {
+        assert_eq!(pick(KURE, true, Some("ort"), None), Backend::Ort);
+        assert_eq!(pick(KURE, true, Some("directml"), None), Backend::Ort);
+        assert_eq!(pick(KURE, true, Some("DirectML"), Some("f16")), Backend::Ort);
+        assert_eq!(pick("/tmp/local-onnx", true, Some("ort"), Some("int8")), Backend::Ort);
+        // Dense models do not run on the ORT sparse backend.
+        for dev in ["ort", "directml"] {
+            let error = resolve_backend(QWEN, false, Some(dev), None).unwrap_err();
+            assert!(matches!(error, MinSyncError::Config(_)), "{dev}: {error:?}");
+        }
+        // Fallback: explicit cpu/metal/cuda or non-ONNX local dir stays on Candle.
+        assert_eq!(pick(KURE, true, Some("cpu"), None), Backend::Candle);
+        assert_eq!(pick("/tmp/no-onnx-here", true, None, None), Backend::Candle);
+    }
+
+    #[cfg(not(feature = "ort"))]
+    #[test]
+    fn device_ort_and_directml_require_ort_feature() {
+        for dev in ["ort", "directml"] {
+            let error = resolve_backend(KURE, true, Some(dev), None).unwrap_err();
+            assert!(matches!(error, MinSyncError::Config(_)), "{dev}: {error:?}");
         }
     }
 }
