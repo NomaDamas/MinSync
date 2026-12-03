@@ -44,8 +44,8 @@ pub fn ort_sparse_options(settings: &SparseConfig) -> Result<inl_ort::OrtSparseO
         .as_deref()
     {
         Some("directml") | Some("dml") => inl_ort::OrtDevice::DirectMl,
-        Some("ort") => inl_ort::OrtDevice::Cpu,
-        None | Some("") | Some("auto") => inl_ort::OrtDevice::Auto,
+        Some("ort-cpu") => inl_ort::OrtDevice::Cpu,
+        None | Some("") | Some("auto") | Some("ort") => inl_ort::OrtDevice::Auto,
         other => inl_ort::OrtDevice::parse(other)?,
     };
     let precision = inl_ort::OrtPrecision::parse(settings.dtype.as_deref())?;
@@ -365,8 +365,18 @@ pub(crate) mod tests {
         assert_eq!(encoder.id(), "org/splade-onnx");
         assert_eq!(encoder.max_length(), Some(384));
 
-        let cpu_ort = SparseConfig {
+        let auto_ort = SparseConfig {
             device: Some("ort".to_string()),
+            dtype: None,
+            ..settings.clone()
+        };
+        let auto_opts = ort_sparse_options(&auto_ort).unwrap();
+        assert_eq!(auto_opts.device, inl_ort::OrtDevice::Auto);
+        assert_eq!(auto_opts.precision, inl_ort::OrtPrecision::Auto);
+        assert!(NativeSparseEncoder::from_config(&auto_ort).is_ok());
+
+        let cpu_ort = SparseConfig {
+            device: Some("ort-cpu".to_string()),
             dtype: None,
             ..settings
         };
