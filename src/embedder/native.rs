@@ -387,7 +387,7 @@ pub enum Backend {
 fn has_exported_onnx_graph(model: &str) -> bool {
     let dir = std::path::Path::new(model);
     dir.is_dir()
-        && ["model.fp16.onnx", "model.int8.onnx", "model.fp32.onnx"]
+        && ["model.fp16.onnx", "model.fp32.onnx"]
             .iter()
             .any(|name| dir.join(name).is_file())
 }
@@ -404,7 +404,7 @@ pub fn resolve_backend(
     let normalized_device = device.map(|d| d.trim().to_ascii_lowercase());
     if matches!(
         normalized_device.as_deref(),
-        Some("ort") | Some("directml") | Some("dml")
+        Some("ort") | Some("ort-cpu") | Some("directml") | Some("dml")
     ) {
         if !sparse {
             return Err(MinSyncError::Config(format!(
@@ -424,7 +424,7 @@ pub fn resolve_backend(
     {
         let ort_dtype_ok = matches!(
             dtype.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
-            None | Some("" | "auto" | "f16" | "fp16" | "int8" | "i8" | "f32" | "fp32")
+            None | Some("" | "auto" | "f16" | "fp16" | "f32" | "fp32")
         );
         if sparse
             && matches!(normalized_device.as_deref(), None | Some("" | "auto"))
@@ -546,8 +546,14 @@ mod backend_tests {
     fn device_ort_and_directml_select_ort_for_sparse_and_reject_dense() {
         assert_eq!(pick(KURE, true, Some("ort"), None), Backend::Ort);
         assert_eq!(pick(KURE, true, Some("directml"), None), Backend::Ort);
-        assert_eq!(pick(KURE, true, Some("DirectML"), Some("f16")), Backend::Ort);
-        assert_eq!(pick("/tmp/local-onnx", true, Some("ort"), Some("int8")), Backend::Ort);
+        assert_eq!(
+            pick(KURE, true, Some("DirectML"), Some("f16")),
+            Backend::Ort
+        );
+        assert_eq!(
+            pick("/tmp/local-onnx", true, Some("ort"), Some("int8")),
+            Backend::Ort
+        );
         // Dense models do not run on the ORT sparse backend.
         for dev in ["ort", "directml"] {
             let error = resolve_backend(QWEN, false, Some(dev), None).unwrap_err();

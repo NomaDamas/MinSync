@@ -70,7 +70,7 @@ inl-server = { version = "0.4.1", default-features = false }
 # layout code build everywhere): the default for the SPLADE encoder on Apple
 # silicon, opt-in (`device = "ane"`) for the dense embedders.
 inl-ane = "0.1.1"
-# Optional ONNX Runtime SPLADE encoder (DirectML FP16 / CPU INT8).
+# Optional ONNX Runtime SPLADE encoder (CUDA / DirectML FP16, CPU FP32 / FP16).
 inl-ort = { version = "0.1.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
