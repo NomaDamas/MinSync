@@ -33,6 +33,38 @@ pub fn sparse_options(settings: &SparseConfig) -> Result<SparseOptions> {
     })
 }
 
+/// The ONNX Runtime sparse engine options `settings` describes.
+#[cfg(feature = "ort")]
+pub fn ort_sparse_options(settings: &SparseConfig) -> Result<inl_ort::OrtSparseOptions> {
+    let defaults = inl_ort::OrtSparseOptions::default();
+    let device = match settings
+        .device
+        .as_deref()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("directml") | Some("dml") => inl_ort::OrtDevice::DirectMl,
+        Some("ort") => inl_ort::OrtDevice::Cpu,
+        None | Some("") | Some("auto") => inl_ort::OrtDevice::Auto,
+        other => inl_ort::OrtDevice::parse(other)?,
+    };
+    let precision = inl_ort::OrtPrecision::parse(settings.dtype.as_deref())?;
+    Ok(inl_ort::OrtSparseOptions {
+        id: parse_native_model_id(&settings.id)?.to_string(),
+        device,
+        precision,
+        max_length: settings.max_length.unwrap_or(DEFAULT_SPARSE_MAX_LENGTH),
+        batch_size: settings.batch_size,
+        max_batch_tokens: settings
+            .max_batch_tokens
+            .unwrap_or(defaults.max_batch_tokens),
+        cache_dir: Some(model_cache_dir(settings.model_cache_dir.as_deref())),
+        query_prefix: settings.query_prefix.clone(),
+        passage_prefix: settings.passage_prefix.clone(),
+        ..defaults
+    })
+}
+
 fn sparse_engine(settings: &SparseConfig, model: &str) -> Result<(Arc<dyn SparseEngine>, usize)> {
     match resolve_backend(
         model,
@@ -67,6 +99,22 @@ fn sparse_engine(settings: &SparseConfig, model: &str) -> Result<(Arc<dyn Sparse
             #[cfg(not(target_os = "macos"))]
             Err(crate::error::MinSyncError::Config(
                 "the Apple Neural Engine needs an Apple silicon Mac".to_string(),
+            ))
+        }
+        Backend::Ort => {
+            #[cfg(feature = "ort")]
+            {
+                let options = ort_sparse_options(settings)?;
+                let max_length = options.max_length;
+                Ok((
+                    Arc::new(inl_ort::OrtSparseEncoder::new(options)?),
+                    max_length,
+                ))
+            }
+            #[cfg(not(feature = "ort"))]
+            Err(crate::error::MinSyncError::Config(
+                "the ONNX Runtime backend requires building minsync with the `ort` feature"
+                    .to_string(),
             ))
         }
     }
@@ -285,5 +333,46 @@ pub(crate) mod tests {
         let encoder = NativeSparseEncoder::from_config(&settings).unwrap();
         let error = encoder.encode(&["x".to_string()]).await.unwrap_err();
         assert!(matches!(error, MinSyncError::Embedding(_)), "{error:?}");
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn ort_sparse_options_and_construction_map_all_fields() {
+        let settings = SparseConfig {
+            id: "native:org/splade-onnx".to_string(),
+            device: Some("directml".to_string()),
+            dtype: Some("f16".to_string()),
+            max_length: Some(384),
+            batch_size: 16,
+            max_batch_tokens: Some(768),
+            query_prefix: Some("[Q] ".to_string()),
+            passage_prefix: Some("[D] ".to_string()),
+            model_cache_dir: Some("/some/cache".to_string()),
+            ..SparseConfig::default()
+        };
+        let options = ort_sparse_options(&settings).unwrap();
+        assert_eq!(options.id, "org/splade-onnx");
+        assert_eq!(options.device, inl_ort::OrtDevice::DirectMl);
+        assert_eq!(options.precision, inl_ort::OrtPrecision::Fp16);
+        assert_eq!(options.max_length, 384);
+        assert_eq!(options.batch_size, 16);
+        assert_eq!(options.max_batch_tokens, 768);
+        assert_eq!(options.cache_dir, Some(PathBuf::from("/some/cache")));
+        assert_eq!(options.query_prefix.as_deref(), Some("[Q] "));
+        assert_eq!(options.passage_prefix.as_deref(), Some("[D] "));
+
+        let encoder = NativeSparseEncoder::from_config(&settings).unwrap();
+        assert_eq!(encoder.id(), "org/splade-onnx");
+        assert_eq!(encoder.max_length(), Some(384));
+
+        let cpu_ort = SparseConfig {
+            device: Some("ort".to_string()),
+            dtype: None,
+            ..settings
+        };
+        let cpu_opts = ort_sparse_options(&cpu_ort).unwrap();
+        assert_eq!(cpu_opts.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(cpu_opts.precision, inl_ort::OrtPrecision::Auto);
+        assert!(NativeSparseEncoder::from_config(&cpu_ort).is_ok());
     }
 }

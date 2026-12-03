@@ -106,6 +106,13 @@ fn resolved_device(
     Ok(
         match resolve_backend(model, sparse, device.as_deref(), dtype.as_deref())? {
             Backend::Ane => Some("ane".to_string()),
+            Backend::Ort => Some(
+                device
+                    .as_deref()
+                    .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("auto"))
+                    .unwrap_or("ort")
+                    .to_string(),
+            ),
             Backend::Candle => device.clone(),
         },
     )
