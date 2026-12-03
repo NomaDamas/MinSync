@@ -546,8 +546,14 @@ mod backend_tests {
     fn device_ort_and_directml_select_ort_for_sparse_and_reject_dense() {
         assert_eq!(pick(KURE, true, Some("ort"), None), Backend::Ort);
         assert_eq!(pick(KURE, true, Some("directml"), None), Backend::Ort);
-        assert_eq!(pick(KURE, true, Some("DirectML"), Some("f16")), Backend::Ort);
-        assert_eq!(pick("/tmp/local-onnx", true, Some("ort"), Some("int8")), Backend::Ort);
+        assert_eq!(
+            pick(KURE, true, Some("DirectML"), Some("f16")),
+            Backend::Ort
+        );
+        assert_eq!(
+            pick("/tmp/local-onnx", true, Some("ort"), Some("int8")),
+            Backend::Ort
+        );
         // Dense models do not run on the ORT sparse backend.
         for dev in ["ort", "directml"] {
             let error = resolve_backend(QWEN, false, Some(dev), None).unwrap_err();
