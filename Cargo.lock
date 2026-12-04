@@ -3591,9 +3591,9 @@ dependencies = [
 
 [[package]]
 name = "inl-ort"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d3f8fce2d03f64fd9ebeaa117c9b880bcfa55a61bc6dd7f09acb6a033fc02ca"
+checksum = "4c9a7279cdfb0a8ab16cb29eda4a24edfa9d078e245560f95cfe3fb850fe70ce"
 dependencies = [
  "async-trait",
  "inl-core",
@@ -3607,9 +3607,9 @@ dependencies = [
 
 [[package]]
 name = "inl-server"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4efce18cc80739c9f690b72848ed88af099619aa9e96274624d9e1433434242"
+checksum = "d7036df36f74371f132b9a30cdc4c8b8ecd5928e45b699b002cd5619f5f91e2a"
 dependencies = [
  "async-trait",
  "axum",
@@ -5109,7 +5109,7 @@ dependencies = [
 
 [[package]]
 name = "minsync"
-version = "0.7.9"
+version = "0.7.10"
 dependencies = [
  "anyhow",
  "arrow-array",
