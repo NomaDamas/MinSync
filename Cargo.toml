@@ -1,6 +1,6 @@
 [package]
 name = "minsync"
-version = "0.7.9"
+version = "0.7.10"
 edition = "2021"
 rust-version = "1.94"
 description = "Manifest-based incremental vector DB indexing CLI for text files"
@@ -62,16 +62,16 @@ jieba-rs = "0.10"
 lindera = { version = "3.0.7", features = ["embed-ipadic", "embed-ko-dic"] }
 # All model inference lives in im-not-llm; MinSync only adapts its engines.
 inl-core = "0.1.2"
-inl-text = "0.1.0"
+inl-text = "0.1.1"
 inl-vision = "0.1.1"
 inl-sparse = "0.1.3"
-inl-server = { version = "0.4.1", default-features = false }
+inl-server = { version = "0.4.2", default-features = false }
 # Apple Neural Engine engines (Core ML, macOS only; the package table and
 # layout code build everywhere): the default for the SPLADE encoder on Apple
 # silicon, opt-in (`device = "ane"`) for the dense embedders.
 inl-ane = "0.1.1"
 # Optional ONNX Runtime SPLADE encoder (CUDA / DirectML FP16, CPU FP32 / FP16).
-inl-ort = { version = "0.1.0", optional = true }
+inl-ort = { version = "0.1.1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `accelerate` routes CPU matmuls to Accelerate.framework (always present on
@@ -90,6 +90,7 @@ mkl = ["inl-core/mkl", "inl-text/mkl", "inl-vision/mkl", "inl-sparse/mkl", "inl-
 cuda = ["inl-core/cuda", "inl-text/cuda", "inl-vision/cuda", "inl-sparse/cuda", "inl-server/cuda"]
 ort = ["dep:inl-ort", "inl-server/ort"]
 directml = ["ort", "inl-ort/directml", "inl-server/directml"]
+ort-cuda = ["ort", "inl-ort/cuda", "inl-server/ort-cuda"]
 
 [target.'cfg(not(windows))'.build-dependencies]
 protobuf-src = "2.1"
