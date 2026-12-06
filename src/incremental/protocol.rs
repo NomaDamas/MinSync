@@ -95,9 +95,7 @@ enum Request {
     Commit(CommitRequest),
     Fail(FailRequest),
     Skip(SkipRequest),
-    Delete {
-        key: String,
-    },
+    Delete { key: String },
     Finish,
 }
 
