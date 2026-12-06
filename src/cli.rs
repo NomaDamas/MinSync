@@ -76,7 +76,6 @@ impl QueryMode {
     }
 }
 
-/// Independent on/off switches for MinSync's three retrievers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retrievers {
     pub vector: bool,
@@ -89,8 +88,6 @@ impl Retrievers {
         usize::from(self.vector) + usize::from(self.sparse) + usize::from(self.bm25)
     }
 
-    /// Stable label written to `QueryResult.mode`. Keeps `"vector"`, `"sparse"`,
-    /// `"bm25"`, and `"hybrid"` (vector+sparse) backwards-compatible.
     pub fn label(self) -> &'static str {
         match (self.vector, self.sparse, self.bm25) {
             (true, false, false) => "vector",
@@ -104,14 +101,6 @@ impl Retrievers {
         }
     }
 
-    /// Resolve the active retriever set from CLI flags and workspace config:
-    /// - Explicit `--mode` maps directly to its shorthand set.
-    /// - If any of `--vector`, `--sparse`, `--bm25` is turned ON (`Some(true)`),
-    ///   run ONLY the flags turned ON (omitted flags default to off).
-    /// - If only negative toggles are passed (e.g. `--sparse=false`), start from
-    ///   every retriever configured in `config` and turn off the requested ones.
-    /// - If nothing was passed, keep the single-retriever workspace default
-    ///   (`bm25` for BM25-only, `sparse` for sparse-only, `vector` otherwise).
     pub fn resolve(
         mode: Option<QueryMode>,
         vector: Option<bool>,
@@ -354,7 +343,6 @@ mod tests {
         ));
     }
 
-    /// `minsync serve` stays up until stopped unless `--idle-timeout` is given, like `inl serve`.
     #[test]
     fn serve_has_no_idle_timeout_by_default() {
         let cli = Cli::try_parse_from(["minsync", "serve"]).expect("serve parses");
@@ -398,7 +386,6 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["minsync", "query", "q", "--mode", "nope"]).is_err());
 
-        // Independent retriever toggles (both before and after the query text).
         let cli = Cli::try_parse_from(["minsync", "query", "--dense", "--bm25", "hello"])
             .expect("toggles before query parse cleanly");
         assert!(matches!(
@@ -425,7 +412,6 @@ mod tests {
             }
         ));
 
-        // Mixing --mode with retriever toggles is rejected.
         assert!(
             Cli::try_parse_from(["minsync", "query", "q", "--mode", "bm25", "--vector"]).is_err()
         );

@@ -28,23 +28,16 @@ pub struct ManifestFileEntry {
     pub fingerprint: Option<String>,
 }
 
-/// Why a path could not be inspected during a scan.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanErrorKind {
-    /// May succeed on a later scan (`EIO`, `EBUSY`, `ETIMEDOUT`, `ESTALE`).
     Transient,
-    /// Needs user action (`EACCES`, `EPERM`, `EISDIR`, symlink loops, ...).
     Permanent,
-    /// The file exceeds the configured `[sync] max_file_bytes` limit.
     SizeGuard,
 }
 
-/// A per-entry scan failure. The scan continues past it; the entry's state
-/// is *unknown*, never "deleted".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScanError {
-    /// Manifest-relative path of the file or directory that failed.
     pub path: String,
     pub kind: ScanErrorKind,
     pub error: String,
@@ -87,17 +80,6 @@ impl Manifest {
         Self::scan_with_baseline_stats(root, source_id, baseline).map(|(manifest, _)| manifest)
     }
 
-    /// Scan `root`, tolerating per-entry failures.
-    ///
-    /// A walk, `stat`, or read error on one entry never aborts the scan: it is
-    /// recorded in [`ScanStats::errors`] and the entry is left out of the
-    /// returned manifest. Entries that vanished (`ENOENT`/`ENOTDIR`) are
-    /// simply absent, like any deleted file. Callers that keep previously
-    /// indexed state MUST pass the result through [`Manifest::carry_unknown`]
-    /// so that errored entries are treated as unknown rather than deleted.
-    ///
-    /// An error on `root` itself is still fatal: nothing can be said about
-    /// any entry, and treating it as "all files deleted" would be destructive.
     pub fn scan_with_baseline_stats(
         root: &Path,
         source_id: &str,
@@ -106,8 +88,6 @@ impl Manifest {
         Self::scan_with_baseline_stats_and_max_file_bytes(root, source_id, baseline, 0)
     }
 
-    /// Scan while skipping files larger than `max_file_bytes`. A value of
-    /// zero keeps the unbounded behavior used by callers without sync config.
     pub fn scan_with_baseline_stats_and_max_file_bytes(
         root: &Path,
         source_id: &str,
@@ -224,14 +204,6 @@ impl Manifest {
         Ok((manifest, stats))
     }
 
-    /// Scan like [`Manifest::scan_with_baseline_stats`], then carry every
-    /// `carry_from` entry the scan could not inspect (see
-    /// [`Manifest::carry_unknown`]). Returns the manifest, the stats (with
-    /// `errors`), and the carried paths.
-    ///
-    /// `baseline` only speeds up hashing; `carry_from` decides what stays
-    /// "known". A forced full sync passes `baseline: None` yet still carries
-    /// from the stored manifest.
     pub fn scan_keeping_unknown(
         root: &Path,
         source_id: &str,
@@ -241,8 +213,6 @@ impl Manifest {
         Self::scan_keeping_unknown_with_max_file_bytes(root, source_id, baseline, carry_from, 0)
     }
 
-    /// Scan with a size cap, preserving previous entries that were too large
-    /// to inspect so their existing index rows cannot be swept as deletions.
     pub fn scan_keeping_unknown_with_max_file_bytes(
         root: &Path,
         source_id: &str,
@@ -263,11 +233,6 @@ impl Manifest {
         Ok((manifest, stats, carried))
     }
 
-    /// Treat every entry of `previous` at or under a path in `errors` as
-    /// *unknown*: copy it into `self` so [`Manifest::diff`] reports no change
-    /// and nothing downstream deletes its indexed chunks. Returns the copied
-    /// paths. This is the guarantee behind "scan errors never delete existing
-    /// chunks".
     pub fn carry_unknown(&mut self, previous: &Manifest, errors: &[ScanError]) -> Vec<String> {
         if errors.is_empty() {
             return Vec::new();
@@ -448,7 +413,6 @@ impl ScanFs for RealFs {
 }
 
 enum IoClass {
-    /// Definitively not there (`ENOENT`, `ENOTDIR`): same as a deletion.
     Gone,
     Transient,
     Permanent,
@@ -493,8 +457,6 @@ fn record_io_error(stats: &mut ScanStats, path: String, error: &std::io::Error) 
     record_error(stats, path, kind, error.to_string());
 }
 
-/// Record a walker error against the entry it names. Errors with no path, or
-/// on `root` itself, stay fatal (see [`Manifest::scan_with_baseline_stats`]).
 fn record_walk_error(root: &Path, error: &ignore::Error, stats: &mut ScanStats) -> Result<()> {
     let relative = walk_error_path(error)
         .and_then(|path| path.strip_prefix(root).ok())
@@ -522,7 +484,6 @@ fn walk_error_path(error: &ignore::Error) -> Option<&Path> {
     }
 }
 
-/// True when `path` or any of its ancestor directories is in `unknown`.
 fn is_under_unknown(path: &str, unknown: &HashSet<&str>) -> bool {
     let mut candidate = path;
     loop {
@@ -1017,7 +978,6 @@ mod tests {
         assert_ne!(first.manifest_hash(), second.manifest_hash());
     }
 
-    /// Injects per-path I/O failures into the scan.
     #[cfg(unix)]
     struct FaultyFs {
         metadata_errors: Vec<(&'static str, i32)>,

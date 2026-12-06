@@ -15,8 +15,6 @@ pub struct TeiEmbedder {
     model: String,
     base_url: String,
     batch_size: usize,
-    /// Current per-request input limit: starts at `batch_size` and only ever
-    /// shrinks, when the server answers 413/504/timeouts for a larger batch.
     batch_limit: AtomicUsize,
     max_concurrent: usize,
     retry: RetryPolicy,
@@ -36,9 +34,6 @@ struct EmbedRequest {
 
 impl TeiEmbedder {
     pub fn new(model: &str, base_url: &str, batch_size: usize) -> Self {
-        // Config stores the embedder id with a provider scheme (e.g.
-        // "tei:intfloat/multilingual-e5-small"). Strip the leading "tei:"
-        // prefix so the informational model id matches the actual TEI model.
         let model = model.strip_prefix("tei:").unwrap_or(model);
         Self {
             model: model.to_string(),
@@ -86,16 +81,11 @@ impl TeiEmbedder {
         self
     }
 
-    /// Cut inputs below `max_length` tokens (`None` keeps the model table's
-    /// documented default, or 8192 tokens for an unknown model). Independent of
-    /// the server-side `truncate` flag.
     pub fn with_max_length(mut self, max_length: Option<usize>) -> Self {
         self.limit = InputLimit::for_model(&self.model, max_length);
         self
     }
 
-    /// `text` as it is sent: passage prefix applied, then cut to the limit.
-    /// The prefix counts toward the budget, so it is cut with the text.
     fn passage_input(&self, text: &str) -> String {
         let full = match &self.passage_prefix {
             Some(prefix) => format!("{prefix}{text}"),
@@ -600,9 +590,6 @@ mod tests {
         assert!(!requests[0].headers.contains_key("authorization"));
     }
 
-    /// Answers 200 with `[[first byte of the text]]` per input, but replies
-    /// with `status` (optionally after `delay`) to any request carrying more
-    /// than `max_inputs` inputs, like a gateway with a batch/latency ceiling.
     struct CeilingTei {
         max_inputs: usize,
         status: u16,
@@ -667,7 +654,6 @@ mod tests {
         let embeddings = embedder.embed(&texts).await.unwrap();
 
         assert_eq!(embeddings, expected_for(&texts), "order must be preserved");
-        // 8 (504) -> 4 (504) -> 2+2 ok, then the second 4 is pre-split to 2+2.
         assert_eq!(server.received_requests().await.unwrap().len(), 6);
     }
 
@@ -764,8 +750,6 @@ mod tests {
         assert!(error.to_string().contains("413"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
-
-    // ---- issue #115: cut inputs below the model context -------------------
 
     #[tokio::test]
     async fn test_tei_input_longer_than_max_length_is_cut_and_counted() {

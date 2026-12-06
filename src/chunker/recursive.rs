@@ -48,7 +48,6 @@ impl Chunker for RecursiveChunker {
             return Ok(Vec::new());
         }
 
-        // Each chunk with the byte offset in `text` where it starts.
         let mut chunks: Vec<(usize, Chunk)> = Vec::new();
         let mut plain_start = 0;
         let mut lines = text.split_inclusive('\n').peekable();
@@ -88,7 +87,6 @@ impl Chunker for RecursiveChunker {
 }
 
 impl RecursiveChunker {
-    /// Chunks of `source[range]`, each with its start offset in `source`.
     fn chunk_plain(&self, source: &str, range: Range<usize>) -> Vec<(usize, Chunk)> {
         let text = &source[range.clone()];
         let bytes = text.as_bytes();
@@ -105,8 +103,6 @@ impl RecursiveChunker {
             merge_splits(&splits, &token_counts, self.max_chunk_size).merged
         };
 
-        // Pieces are consecutive substrings of `text`; searching covers a
-        // split the splitter dropped.
         let mut cursor = range.start;
         let mut chunks = Vec::new();
         for piece in merged.iter().flat_map(|text| self.hard_cap(text)) {

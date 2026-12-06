@@ -1,24 +1,3 @@
-//! Batch indexing: read, normalize, chunk and derive doc IDs for a group of
-//! files, embed every missing chunk of the group in one call, and write the
-//! whole group to the store with one commit per kind of write.
-//!
-//! Per batch of N files the store sees exactly: one `existing_ids`, one
-//! `update` (reused chunks), one `insert_new` (new chunks), and one delete for
-//! removed files. The cost of a LanceDB write is dominated by the commit, not
-//! the rows, so N files cost about what one did.
-//!
-//! The stale-chunk sweep (an edited file's old rows) is NOT part of the batch:
-//! [`sweep_stale_rows`] runs after the batch's new rows have their sparse
-//! vectors. A file's old rows are the only ones a sparse query can still find
-//! until then, so sweeping them with the batch would leave the file out of
-//! every lexical search between the sweep and the encode.
-//!
-//! One bad file must not sink the run. With `[sync] on_file_error = "skip"`
-//! (the default) a file whose read, chunk, token-count, embed or store step
-//! fails is recorded in `SyncResult.files_failed` and the rest proceeds; a
-//! batch commit that fails is retried file by file to find the culprit.
-//! `"fail"` aborts on the first error instead.
-
 use crate::chunker::Chunker;
 use crate::config::{Config, OnFileError};
 use crate::embedder::{Embedder, ImageInput, MediaInput, MediaKind};
@@ -35,11 +14,8 @@ use crate::vectorstore::{Document, DocumentUpdate, Filter, VectorStore};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// Audio or video windows cut and embedded per call: a window is a megabyte or two once cut.
 const MEDIA_WINDOWS_PER_CALL: usize = 4;
 
-/// Chunk type stored for a standalone image file embedded directly via a
-/// multimodal embedder (e.g. `native-multimodal:google/embeddinggemma-2`).
 pub(crate) const IMAGE_CHUNK_TYPE: &str = "image";
 
 pub(super) struct SyncFileContext<'a> {
@@ -52,18 +28,13 @@ pub(super) struct SyncFileContext<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BatchKind {
-    /// Added or modified file: (re)index its chunks.
     Index,
-    /// File removed from the tree: drop all of its chunks.
     Delete,
 }
 
 pub(super) struct BatchItem {
     pub path: String,
     pub kind: BatchKind,
-    /// A resumed run already committed this path with older content. Its
-    /// rows carry the reused sync token, so the stale sweep cannot tell them
-    /// from fresh ones: clear the path before indexing.
     pub purge_first: bool,
 }
 
@@ -72,8 +43,6 @@ struct PreparedChunk {
     doc_id: String,
     content_hash: String,
     image: Option<ImageInput>,
-    /// An audio or video window: the file it is cut from, cut only when it is embedded so a long
-    /// recording never sits in memory as all its windows at once.
     media: Option<(std::path::PathBuf, MediaWindow)>,
 }
 
@@ -84,28 +53,16 @@ struct PreparedFile<'a> {
 }
 
 enum Prepared<'a> {
-    /// The file vanished since the scan; treat it like a deletion.
     Gone,
     File(PreparedFile<'a>),
 }
 
-/// Consecutive failures (across files and batches, reset by any success)
-/// after which the per-file retry concludes the failure is systemic and
-/// aborts the run. Already-committed batches stay in `progress.jsonl`.
-///
-/// An embed failure is narrowed down to chunks (see [`embed_isolating`]) and
-/// each chunk that fails all of its attempts counts **once**; a store failure
-/// counts once per file.
 const SYSTEMIC_STREAK: usize = 3;
 
-/// An error tagged with the pipeline stage that produced it.
 struct StageError {
     stage: FileStage,
     error: MinSyncError,
-    /// The embed step already updated the systemic streak chunk by chunk, so
-    /// the caller must not count this failure again.
     counted: bool,
-    /// The streak limit was reached inside the embed step: abort the run.
     abort: bool,
 }
 
@@ -118,25 +75,17 @@ fn at(stage: FileStage) -> impl Fn(MinSyncError) -> StageError {
     }
 }
 
-/// How a failing embed call is narrowed down to the chunks that cause it.
 pub(super) struct Isolation<'a> {
-    /// Failed chunks in a row over the whole run; owned by the caller.
     pub streak: &'a mut usize,
-    /// Failed chunks in a row after which the run aborts.
     pub limit: usize,
-    /// Error of an identical whole-call attempt that already failed, so the
-    /// same request is not sent again.
     pub known_failure: Option<MinSyncError>,
 }
 
 enum IsolatedFailure {
-    /// The streak limit (or a deadline) was hit: abort the run.
     Abort(MinSyncError),
-    /// At least one chunk stayed bad: the file fails, the run goes on.
     Chunk(MinSyncError),
 }
 
-/// Prefix an embedding error with the position of the chunk it is about.
 fn with_chunk(error: MinSyncError, chunk: usize) -> MinSyncError {
     match error {
         MinSyncError::Embedding(message) => {
@@ -146,18 +95,6 @@ fn with_chunk(error: MinSyncError, chunk: usize) -> MinSyncError {
     }
 }
 
-/// Embed `texts`, narrowing a failing call down to the chunks that cause it.
-///
-/// A failing call over several chunks is halved and each half retried, so a
-/// request-level failure (an over-limit token total, one input the server
-/// rejects) costs about `2 * log2(n)` extra calls instead of `n`. A single
-/// chunk is attempted `attempt_limit` times in total. A chunk that fails all
-/// its attempts counts **once** toward the systemic streak; any successful
-/// call resets the streak. When the streak reaches `limit` the failure is
-/// systemic (embedder down, bad key) and the run aborts. A deadline
-/// ([`MinSyncError::Timeout`]) always aborts: the embedder is stuck.
-///
-/// Every chunk is tried, so one report names every bad chunk of the file.
 async fn embed_isolating(
     embedder: &dyn Embedder,
     texts: &[String],
@@ -200,7 +137,6 @@ async fn embed_isolating(
             stack.push(range.start..middle);
             continue;
         }
-        // A single chunk: the call above was attempt 1.
         let index = range.start;
         let mut last = error;
         let mut recovered = false;
@@ -247,8 +183,6 @@ fn path_filter(source_id: &str, paths: Vec<String>) -> Filter {
     ])
 }
 
-/// Prefix `error` with `path` unless its text already names it, keeping the
-/// variant so exit codes are unchanged.
 fn with_path(error: MinSyncError, path: &str) -> MinSyncError {
     if error.to_string().contains(path) {
         return error;
@@ -269,18 +203,12 @@ fn with_path(error: MinSyncError, path: &str) -> MinSyncError {
     }
 }
 
-/// Record `failure` in `result` (skip mode) or abort with the path attached
-/// (fail mode). A timeout always aborts: it means the embedder is stuck, not
-/// that this file is bad, and it has its own exit code.
 fn record_failure(
     skip: bool,
     path: &str,
     failure: StageError,
     result: &mut SyncResult,
 ) -> Result<()> {
-    // An embedder deadline means the native runtime is wedged for the rest of
-    // the process: skipping files would only time out again. Abort (exit 7);
-    // `progress.jsonl` keeps what was already committed.
     if !skip || matches!(failure.error, MinSyncError::Timeout(_)) {
         return Err(with_path(failure.error, path));
     }
@@ -298,8 +226,6 @@ fn record_failure(
     Ok(())
 }
 
-/// Embed raw `images`, narrowing a failing call down to the offending image
-/// (same halving / systemic-streak contract as [`embed_isolating`]).
 async fn embed_images_isolating(
     embedder: &dyn Embedder,
     images: &[ImageInput],
@@ -318,8 +244,6 @@ async fn embed_images_isolating(
     .await
 }
 
-/// Embed already-cut audio or video `media`, narrowing a failing call down to the offending
-/// window (the same contract as [`embed_images_isolating`]).
 async fn embed_media_isolating(
     embedder: &dyn Embedder,
     media: &[MediaInput],
@@ -341,8 +265,6 @@ async fn embed_media_isolating(
 type EmbedFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<f32>>>> + Send + 'a>>;
 
-/// The halving search both of the above run: `call(range)` embeds that range of the `count`
-/// inputs; a failing range is split until the failing input is alone.
 async fn embed_inputs_isolating<'a, F>(
     call: F,
     count: usize,
@@ -429,9 +351,6 @@ where
     Ok(vectors.into_iter().flatten().collect())
 }
 
-/// An audio or video file as its windows: one chunk each, with the cut left for when it is
-/// embedded. Rows carry no text (so file names never skew the lexical side), and their
-/// `heading_path` is `path#t=START,END`.
 async fn prepare_media_file<'a>(
     file_path: &Path,
     item: &'a BatchItem,
@@ -515,12 +434,6 @@ async fn prepare_media_file<'a>(
     }))
 }
 
-/// Read, normalize, chunk, count truncation and derive ids for one file.
-///
-/// When the configured embedder supports direct image embeddings (e.g.
-/// `native-multimodal:google/embeddinggemma-2`), supported image files
-/// (`.png`, `.jpg`, `.jpeg`, `.webp`) produce one `"image"` chunk backed by
-/// raw encoded bytes instead of failing the UTF-8 text read.
 async fn prepare_file<'a>(
     root: &Path,
     item: &'a BatchItem,
@@ -565,10 +478,6 @@ async fn prepare_file<'a>(
                 0,
             );
             let chunk = Chunk {
-                // Image rows carry visual vectors only; leave `text` empty so
-                // SPLADE stores an empty sparse vector and filename/folder
-                // tokens never distort hybrid RRF rankings against real visual
-                // similarity or OCR/VLM text mirrors.
                 text: String::new(),
                 chunk_type: IMAGE_CHUNK_TYPE.to_string(),
                 heading_path: item.path.clone(),
@@ -652,12 +561,6 @@ async fn prepare_file<'a>(
     }))
 }
 
-/// Index/delete `items` as one unit. Every item either lands in the store
-/// and in `result.files_processed*`, or (skip mode) in `result.files_failed`;
-/// in fail mode the first error aborts with nothing recorded for the batch.
-///
-/// `systemic_streak` counts consecutive embed/store failures over the whole
-/// run; the caller owns it so it survives from one batch to the next.
 pub(super) async fn index_batch(
     root: &Path,
     items: &[BatchItem],
@@ -668,8 +571,6 @@ pub(super) async fn index_batch(
     let skip = context.config.sync.on_file_error == OnFileError::Skip;
     let failed_before = result.files_failed.len();
 
-    // Read + chunk + id every file; files that vanished since the scan are
-    // handled like deletions.
     let mut delete_paths: Vec<String> = Vec::new();
     let mut prepared: Vec<PreparedFile<'_>> = Vec::new();
     for item in items {
@@ -701,33 +602,21 @@ pub(super) async fn index_batch(
                 error = %failure.error,
                 "batch commit failed; retrying file by file"
             );
-            // Embed/store failures that hit file after file are an outage or
-            // a misconfiguration (embedder down, bad key, disk full), not bad
-            // files. Give up after a few in a row, whether or not earlier
-            // batches of this run succeeded, with the original error so the
-            // hard failure (and its exit code) is preserved. While nothing
-            // has succeeded yet, a batch whose every file failed is enough.
             let nothing_succeeded = result.files_processed == 0;
             let streak_limit = if nothing_succeeded {
                 prepared_items.len().min(SYSTEMIC_STREAK)
             } else {
                 SYSTEMIC_STREAK
             };
-            // The same rule counted in chunks: with nothing committed yet,
-            // failing every chunk of the batch is enough, so a lone failing
-            // chunk still aborts, but one bad chunk among good ones does not.
             let chunk_limit = if nothing_succeeded {
                 batch_chunks.clamp(1, SYSTEMIC_STREAK)
             } else {
                 SYSTEMIC_STREAK
             };
-            // With one file and nothing else to write, the batch commit was
-            // already this file's whole embed call: do not send it again.
             let mut first_failure =
                 (prepared_items.len() == 1 && delete_paths.is_empty()).then_some(failure);
             for item in prepared_items {
                 let outcome = match first_failure.take() {
-                    // Not an embed failure: a retry would repeat it as is.
                     Some(failure) if failure.stage != FileStage::Embed => Err(failure),
                     known => {
                         let mut isolation = Isolation {
@@ -761,7 +650,6 @@ pub(super) async fn index_batch(
                             result.files_failed.truncate(failed_before);
                             return Err(with_path(failure.error, &item.path));
                         }
-                        // A chunk-level embed failure already moved the streak.
                         if !failure.counted {
                             let systemic =
                                 matches!(failure.stage, FileStage::Embed | FileStage::Store);
@@ -805,9 +693,6 @@ pub(super) async fn index_batch(
     Ok(())
 }
 
-/// Write `files` and delete `delete_paths` in one pass: existence check,
-/// embed, update, insert, stale sweep, delete. Counters in `result` move
-/// only when every write succeeded.
 async fn commit(
     files: Vec<PreparedFile<'_>>,
     delete_paths: &[String],
@@ -820,10 +705,6 @@ async fn commit(
     let store_stage = at(FileStage::Store);
     let embed_stage = at(FileStage::Embed);
 
-    // Files being re-indexed after a resume have old rows that carry this
-    // run's token, so the stale sweep cannot tell them from fresh ones.
-    // Their rows are cleared after embedding succeeded (see below) and their
-    // chunks are all treated as new, so an embed failure leaves them intact.
     let purge: Vec<String> = files
         .iter()
         .filter(|file| file.item.purge_first)
@@ -832,8 +713,6 @@ async fn commit(
     let mut chunks_deleted = 0;
     let truncated_total: usize = files.iter().map(|file| file.truncated).sum();
 
-    // One id-only existence check for the whole batch. Purged files skip it:
-    // their rows are cleared before the insert, so every chunk is written new.
     let all_ids: Vec<String> = files
         .iter()
         .filter(|file| !file.item.purge_first)
@@ -845,7 +724,6 @@ async fn commit(
     let mut docs_to_embed: Vec<Document> = Vec::new();
     let mut images_to_embed: Vec<Option<ImageInput>> = Vec::new();
     let mut media_to_embed: Vec<Option<(std::path::PathBuf, MediaWindow)>> = Vec::new();
-    // Position of each new chunk within its own file, for error messages.
     let mut chunk_in_file: Vec<usize> = Vec::new();
     for file in files {
         let path = file.item.path.as_str();
@@ -886,15 +764,7 @@ async fn commit(
         }
     }
 
-    // Embed first: the slow, fallible step runs before any write, so a
-    // failure leaves the store untouched by this batch.
-    //
-    // Identical chunk text or image bytes (same content hash) embeds once, and
-    // vectors the store already holds for that hash are reused. Text chunks go
-    // to the embedder longest first so consecutive batches pad far less; raw
-    // image chunks go through `embed_images` into the same vector space.
     if context.embedder.is_sparse_only() {
-        // Sparse-only workspace: the vector column is a required placeholder.
         for doc in &mut docs_to_embed {
             doc.embedding = vec![0.0; crate::config::SPARSE_ONLY_DIMENSION];
         }
@@ -930,7 +800,6 @@ async fn commit(
                 text_to_embed.push(index);
             }
         }
-        // Windows go in file order (and, within a file, in time order), the way they were made.
         window_to_embed.sort_unstable();
         text_to_embed.sort_by_key(|&index| std::cmp::Reverse(docs_to_embed[index].text.len()));
         let total_newly_embedded =
@@ -1066,8 +935,6 @@ async fn commit(
             }
         }
 
-        // Audio and video windows: cut just before they are embedded, a few at a time, so a long
-        // recording is never all in memory. A window that fails is isolated like an image.
         for group in window_to_embed.chunks(MEDIA_WINDOWS_PER_CALL) {
             let mut inputs: Vec<MediaInput> = Vec::with_capacity(group.len());
             for &index in group {
@@ -1169,8 +1036,6 @@ async fn commit(
             .map_err(&store_stage)?;
     }
 
-    // A removed file's rows go with the batch: nothing replaces them. (An edited
-    // file's old rows stay until `sweep_stale_rows` runs, after its new rows are encoded.)
     if !delete_paths.is_empty() {
         chunks_deleted += context
             .store
@@ -1185,15 +1050,6 @@ async fn commit(
     Ok(())
 }
 
-/// Delete the old rows of files that were just re-indexed: rows of `paths` whose `seen_token`
-/// is not this run's. Returns how many rows went.
-///
-/// This is the second half of replacing an edited file. The first half (`index_batch`) adds
-/// the new rows; this one removes the old ones, and the caller runs it only once the new rows
-/// have their sparse vectors, so that at every instant between the two writes the file
-/// answers a sparse query with its old rows or its new ones, never with neither.
-///
-/// Idempotent, and safe to repeat after a crash: the old rows still carry the old token.
 pub(super) fn sweep_stale_rows(
     store: &mut dyn VectorStore,
     source_id: &str,
@@ -1214,18 +1070,6 @@ fn is_finite_embedding(embedding: &[f32]) -> bool {
     embedding.iter().all(|value| value.is_finite())
 }
 
-/// Re-embed chunks whose vectors contain NaN/inf, one text per request.
-///
-/// Local GPU backends can emit non-finite values for a single chunk inside a
-/// large batch without the input itself being invalid, so re-embedding it
-/// alone usually yields a valid vector. Without this, one bad vector aborts
-/// the whole sync at write time. Chunks that stay non-finite after
-/// `max_retries` single-text attempts fail with the file path and chunk index
-/// so the offending file can be inspected or excluded.
-///
-/// A deterministic in-process embedder (native) gets exactly one single-chunk
-/// attempt, which rules out cross-batch padding effects; repeating the
-/// identical forward pass on the same device would only burn more passes.
 async fn repair_non_finite_embeddings(
     embedder: &dyn Embedder,
     texts: &[String],

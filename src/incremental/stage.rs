@@ -1,32 +1,3 @@
-//! A materialization stage: an external host turns source items into
-//! deterministic output files, and MinSync owns the state around them.
-//!
-//! The host parses, writes each output next to its final path and renames it
-//! into place; MinSync never parses anything. For every item the commit
-//! order is the core's one invariant:
-//!
-//! ```text
-//! host writes the output  ->  commit() validates it  ->  journal append
-//! ```
-//!
-//! [`StageRun::commit`] refuses to record a completion unless the output is a
-//! regular file inside the managed output root, matches the claimed size and
-//! digest, and belongs to the declared source version and fingerprint. A
-//! crash between the host's write and `commit` leaves no record, so the item
-//! is redone (the host's write is idempotent). A completion is only trusted
-//! on a later run while its output still verifies.
-//!
-//! State lives in one directory per stage: `lock` (held for the whole run,
-//! released by the OS on any exit), `txn.json` (run marker),
-//! `progress.jsonl` (the append-only journal) and `snapshot.json` (the
-//! committed state, rewritten once by [`StageRun::finish`]).
-//!
-//! Machine-readable refusals carry a stable code (`MinSyncError::Stage`):
-//! `invalid_request`, `invalid_item_key`, `duplicate_item`, `unknown_item`,
-//! `version_mismatch`, `fingerprint_mismatch`, `invalid_output_path`,
-//! `output_missing`, `output_not_file`, `output_mismatch`, `output_conflict`,
-//! `still_present`, `preserved_item`, `source_mismatch`, `corrupt_state`.
-
 use super::fsio::{open_no_follow, sha256_file, sha256_reader, sync_for_commit};
 use super::item::{validate_item_key, validate_output_path};
 use super::journal::{Journal, Ledger, Outcome, OutputRef, Record, RunHeader, JOURNAL_FILE};
@@ -41,60 +12,37 @@ use std::path::{Path, PathBuf};
 
 const MAX_ERROR_CHARS: usize = 2000;
 
-/// How hard `open` checks that a recorded output is still intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyMode {
-    /// Present, regular, same size, and either the recorded mtime or the
-    /// recorded digest. Hashing is only paid when the mtime moved.
     #[default]
     Fast,
-    /// Always re-hash: catches a change that kept size and mtime.
     Digest,
 }
 
 #[derive(Debug, Clone)]
 pub struct StageSpec {
-    /// Stage name (`[A-Za-z0-9._-]`, at most 64 characters).
     pub stage: String,
-    /// Corpus identity; a state directory belongs to exactly one.
     pub source_id: String,
-    /// Everything that changes what the stage produces (parser name and
-    /// version, normalization, output format, ...).
     pub fingerprint: String,
-    /// The host's retry policy identity. A deferred failure is held only
-    /// while this, the source version and the processing fingerprint stay
-    /// the same.
     pub retry_fingerprint: Option<String>,
-    /// The host asked for deferred failures to be retried after all.
     pub retry_failed: bool,
-    /// Directory that holds every output. Created if missing.
     pub output_root: PathBuf,
     pub full: bool,
     pub verify: VerifyMode,
-    /// Wait for another run's lock instead of failing.
     pub wait: bool,
 }
 
-/// What the host says about an output it just wrote. `size` and `digest`
-/// are optional cross-checks; MinSync always measures the file itself.
 #[derive(Debug, Clone)]
 pub struct OutputClaim {
-    /// Path relative to the output root.
     pub path: String,
     pub size: Option<u64>,
-    /// `sha256:<hex>`.
     pub digest: Option<String>,
 }
 
-/// What the host wants a failure to do besides recording it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FailOptions {
-    /// Hold the failure: it is not retried while the source version, the
-    /// processing fingerprint and the retry fingerprint stay the same.
     pub defer: bool,
-    /// Throw the item's previous completion and output away instead of
-    /// leaving the last good output in place.
     pub discard_output: bool,
 }
 
@@ -103,7 +51,6 @@ pub struct Counts {
     pub process: usize,
     pub retry: usize,
     pub skip: usize,
-    /// Skips that rest on the interrupted run's ledger (a subset of `skip`).
     pub resumed: usize,
     pub delete: usize,
     pub preserve: usize,
@@ -112,20 +59,16 @@ pub struct Counts {
 #[derive(Debug)]
 pub struct OpenReport {
     pub run_token: String,
-    /// An interrupted run's ledger was resumed.
     pub resumed: bool,
-    /// Work still to do: `process`, `retry` and `delete`, in key order.
     pub decisions: Vec<Decision>,
     pub counts: Counts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinishReport {
-    /// Items committed in this run, including ones resumed from its ledger.
     pub committed: usize,
     pub deleted: usize,
     pub failed: usize,
-    /// Items that still need work (failed, never touched, or not deleted).
     pub pending: usize,
 }
 
@@ -139,7 +82,6 @@ pub struct StageRun {
     journal: Journal,
     items: BTreeMap<String, String>,
     unknown: BTreeSet<String>,
-    /// Output path -> owning item, so one file never backs two items.
     owners: HashMap<String, String>,
 }
 
@@ -213,7 +155,6 @@ pub(super) fn mtime_ns(metadata: &std::fs::Metadata) -> u128 {
         .map_or(0, |elapsed| elapsed.as_nanos())
 }
 
-/// Whether a recorded output is still on disk and unchanged.
 pub(super) fn output_matches(root: &Path, output: &OutputRef, mode: VerifyMode) -> bool {
     if validate_output_path(&output.path).is_err() {
         return false;
@@ -231,7 +172,6 @@ pub(super) fn output_matches(root: &Path, output: &OutputRef, mode: VerifyMode) 
     sha256_file(&path).is_ok_and(|digest| digest == output.digest)
 }
 
-/// Hash of the source listing, for the run marker.
 fn source_hash(items: &BTreeMap<String, String>) -> String {
     let mut hasher = Sha256::new();
     for (key, version) in items {
@@ -247,8 +187,6 @@ fn truncate_error(error: &str) -> String {
     error.chars().take(MAX_ERROR_CHARS).collect()
 }
 
-/// Tally one decision into a report's counts. A skip that rests on a
-/// deferred failure is still a skip, and is counted like any other.
 pub(super) fn tally(counts: &mut Counts, decision: &Decision) {
     match decision.action {
         Action::Process => counts.process += 1,
@@ -262,12 +200,9 @@ pub(super) fn tally(counts: &mut Counts, decision: &Decision) {
     }
 }
 
-/// Remove one relative output file, refusing to leave the root through a
-/// symlinked parent directory. Idempotent: a missing file is not an error.
 fn unlink_output(root: &Path, path: &str) -> Result<bool> {
     validate_output_path(path)?;
     let target = root.join(path);
-    // A symlinked directory must not let the unlink leave the root.
     match target.parent().unwrap_or(root).canonicalize() {
         Ok(parent) if !parent.starts_with(root) => Err(MinSyncError::stage(
             "invalid_output_path",
@@ -284,12 +219,6 @@ fn unlink_output(root: &Path, path: &str) -> Result<bool> {
 }
 
 impl StageRun {
-    /// Open a run, or resume the interrupted one.
-    ///
-    /// Everything is validated before any state is touched. The state lock
-    /// is then taken and held until the run is finished or dropped; if
-    /// another run holds it this fails with [`MinSyncError::LockFailed`]
-    /// (or waits, with `spec.wait`).
     pub fn open(
         state_dir: &Path,
         spec: StageSpec,
@@ -334,7 +263,6 @@ impl StageRun {
             &baseline,
             &spec.fingerprint,
         );
-        // Read the interrupted run's ledger BEFORE clearing its marker.
         let resumed = Journal::load(&journal_path)
             .into_ledger(&journal_path)
             .filter(|ledger| ledger.header.resumes(&expected));
@@ -353,7 +281,7 @@ impl StageRun {
             None => (expected.clone(), Ledger::new(expected)),
         };
         ledger.header = header.clone();
-        ledger.torn_tail = false; // the rewrite below drops a torn tail
+        ledger.torn_tail = false;
 
         Transaction::new(
             &spec.source_id,
@@ -383,9 +311,6 @@ impl StageRun {
                 Action::Skip => {
                     counts.skip += 1;
                     counts.resumed += usize::from(decision.resumed);
-                    // A skip that rests on a deferred failure has to be
-                    // visible to the host, which otherwise cannot tell it
-                    // from an item that is simply up to date.
                     if decision.deferred_error.is_some() {
                         decisions.push(decision);
                     }
@@ -475,8 +400,6 @@ impl StageRun {
         Ok(())
     }
 
-    /// The output file at `path`: a regular file whose real location is
-    /// inside the output root (no symlink may lead out of it).
     fn resolve_output(&self, path: &str) -> Result<PathBuf> {
         validate_output_path(path)?;
         let candidate = self.output_root.join(path);
@@ -511,10 +434,6 @@ impl StageRun {
         Ok(candidate)
     }
 
-    /// Record `key` as committed for `version` once its output verifies.
-    ///
-    /// The output file is made durable first, then validated, and only then
-    /// is the completion appended: a refused commit leaves no record.
     pub fn commit(
         &mut self,
         key: &str,
@@ -535,9 +454,6 @@ impl StageRun {
             ));
         }
         let path = self.resolve_output(&claim.path)?;
-        // One descriptor for everything below, opened without following a
-        // symlink: the size, mtime and digest recorded all describe the same
-        // bytes, and a link swapped in after the checks above is refused.
         let mut file = open_no_follow(&path).map_err(|error| match error.raw_os_error() {
             #[cfg(unix)]
             Some(code) if code == libc::ELOOP => MinSyncError::stage(
@@ -557,8 +473,6 @@ impl StageRun {
                 format!("output {:?} is not a regular file", claim.path),
             ));
         }
-        // The host renamed it into place; make sure the bytes behind that
-        // name survive a power loss before anything points at them.
         sync_for_commit(&file, &path)?;
         let output = OutputRef {
             path: claim.path.clone(),
@@ -606,13 +520,6 @@ impl StageRun {
         Ok(output)
     }
 
-    /// Record that processing `key` failed. Nothing is committed and, unless
-    /// `options.discard_output` says otherwise, the item's previous output is
-    /// left alone: a failure never erases a last good result by accident.
-    ///
-    /// With `options.defer` the failure is held: it is not retried while the
-    /// source version, the processing fingerprint and the run's retry
-    /// fingerprint stay the same.
     pub fn fail(
         &mut self,
         key: &str,
@@ -623,8 +530,6 @@ impl StageRun {
     ) -> Result<()> {
         self.check_item(key, version, fingerprint)?;
         if options.discard_output {
-            // Remove the output before recording anything: a crash in
-            // between leaves no record, so the item is simply redone.
             self.discard_output(key)?;
         }
         let retry_fingerprint = if options.defer {
@@ -645,12 +550,6 @@ impl StageRun {
         Ok(())
     }
 
-    /// Record a deliberate omission of `key`: the item is part of the
-    /// source, but it produces no output and none is expected while its
-    /// source version and this run's fingerprint stay the same.
-    ///
-    /// Any output a previous completion recorded is removed first, so an
-    /// omission never leaves an output behind that nothing points at.
     pub fn skip(&mut self, key: &str, version: &str, reason: &str) -> Result<()> {
         self.check_item(key, version, None)?;
         self.discard_output(key)?;
@@ -660,10 +559,6 @@ impl StageRun {
         Ok(())
     }
 
-    /// Remove the output of an item whose source is confirmed gone, then
-    /// record the deletion, which also clears any omission or failure the
-    /// item held. Idempotent: an item that holds nothing records nothing.
-    /// Returns whether a file was removed.
     pub fn delete(&mut self, key: &str) -> Result<bool> {
         validate_item_key(key)?;
         if self.items.contains_key(key) {
@@ -688,27 +583,18 @@ impl StageRun {
         Ok(removed.is_some())
     }
 
-    /// Remove the output `key` is currently recorded as having, if any, and
-    /// stop treating it as that file's owner. The caller appends the record
-    /// that supersedes the completion.
     fn discard_output(&mut self, key: &str) -> Result<Option<String>> {
         let Some(path) = completion(&self.snapshot, &self.ledger, key)
             .and_then(|done| done.output)
             .map(|output| output.path.clone())
         else {
-            return Ok(None); // nothing committed, nothing to remove
+            return Ok(None);
         };
         let removed = unlink_output(&self.output_root, &path)?;
         self.owners.remove(&path);
         Ok(removed.then_some(path))
     }
 
-    /// Compact the run into the snapshot (one atomic write), drop the
-    /// journal and the run marker, and release the lock. Items that were
-    /// not committed keep their previous completion and are reported as
-    /// pending; they are simply retried by the next run. A deferred failure
-    /// is not pending: nothing will retry it until the host changes
-    /// something or asks for a retry.
     pub fn finish(mut self) -> Result<FinishReport> {
         // Every record is already durable and held in `self.ledger`; close
         // the journal handle so removing the file below works on Windows too.
@@ -757,17 +643,11 @@ impl StageRun {
                 Outcome::Skipped => {}
             }
         }
-        // A failure or an omission only matters while its item is still in
-        // the source.
         next.failed
             .retain(|key, _| self.items.contains_key(key) || self.unknown.contains(key));
         next.skipped
             .retain(|key, _| self.items.contains_key(key) || self.unknown.contains(key));
         next.updated_at = chrono::Utc::now().to_rfc3339();
-        // A snapshot loaded from an older build keeps its own format, but
-        // this build writes omissions and the deferred-failure fields; the
-        // saved file must be the format that describes them, or the next
-        // reader would trust a format-1 file to have neither.
         next.format = SNAPSHOT_FORMAT;
 
         next.save(&self.dir.join(SNAPSHOT_FILE))?;
@@ -848,7 +728,6 @@ mod tests {
             .collect()
     }
 
-    /// What a host does: write beside the target, then rename into place.
     fn write_output(env: &Env, rel: &str, content: &str) {
         let target = env.out.join(rel);
         std::fs::create_dir_all(target.parent().unwrap()).expect("parent");
@@ -874,7 +753,6 @@ mod tests {
         }
     }
 
-    /// Process `key` the way a host would: write its output, then commit it.
     fn produce(env: &Env, run: &mut StageRun, key: &str, version: &str, content: &str) {
         let rel = format!("{key}.md");
         write_output(env, &rel, content);
@@ -928,7 +806,7 @@ mod tests {
         let (mut run, _) = open(&env, "fp", &all);
         produce(&env, &mut run, "a", "v1", "alpha");
         produce(&env, &mut run, "b", "v1", "beta");
-        drop(run); // killed: no finish
+        drop(run);
 
         let (mut run, report) = open(&env, "fp", &all);
         assert!(report.resumed);
@@ -948,7 +826,6 @@ mod tests {
         let env = env();
         let (run, _) = open(&env, "fp", &[("a", "v1")]);
         write_output(&env, "a.md", "alpha");
-        // crash after the output commit, before the completion record
         drop(run);
         assert!(env.out.join("a.md").exists());
 
@@ -1171,7 +1048,7 @@ mod tests {
         assert!(run.delete("b").unwrap(), "output removed");
         assert!(!env.out.join("b.md").exists());
         assert!(!run.delete("b").unwrap(), "second delete is a no-op");
-        drop(run); // crash before finish
+        drop(run);
 
         let (run, report) = open(&env, "fp", &[("a", "v1")]);
         assert!(report.decisions.is_empty(), "{:?}", report.decisions);
@@ -1243,7 +1120,7 @@ mod tests {
             actions(&[("a", Action::Process), ("b", Action::Process)])
         );
         produce(&env, &mut run, "a", "v1", "alpha-2");
-        run.finish().unwrap(); // b was left undone
+        run.finish().unwrap();
 
         let (_run, report) = open(&env, "parser-2", &all);
         assert_eq!(
@@ -1354,8 +1231,8 @@ mod tests {
         run.finish().unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        write_output(&env, "a.md", "ALPHA"); // same size, different bytes
-        write_output(&env, "b.md", "beta"); // new mtime, identical bytes
+        write_output(&env, "a.md", "ALPHA");
+        write_output(&env, "b.md", "beta");
 
         let (_run, report) = open(&env, "fp", &[("a", "v1"), ("b", "v1")]);
         assert_eq!(pending(&report), actions(&[("a", Action::Process)]));
@@ -1513,7 +1390,6 @@ mod tests {
         let snapshot_path = env.state.join(SNAPSHOT_FILE);
         let snapshot_before = std::fs::read(&snapshot_path).unwrap();
 
-        // One edited document in a 400-item corpus.
         let mut edited = refs.clone();
         edited[200].1 = "v2";
         let (mut run, report) = open(&env, "fp", &edited);
@@ -1553,8 +1429,6 @@ mod tests {
         run.finish().unwrap();
         assert!(env.out.join("a.md").exists());
 
-        // v2 is deliberately omitted: the item stays in the source, but it
-        // produces nothing, so the v1 output must not be left behind.
         let (mut run, report) = open(&env, "fp", &[("a", "v2")]);
         assert_eq!(pending(&report), actions(&[("a", Action::Process)]));
         run.skip("a", "v2", "unsupported type").unwrap();
@@ -1570,18 +1444,12 @@ mod tests {
         assert_eq!(snapshot.skipped["a"].fingerprint, "fp");
         assert_eq!(snapshot.skipped["a"].reason, "unsupported type");
 
-        // The same source version is reusable with no output at all.
         let (_run, report) = open(&env, "fp", &[("a", "v2")]);
         assert!(report.decisions.is_empty(), "{:?}", report.decisions);
         assert_eq!(report.counts.skip, 1);
         assert_eq!(report.counts.process, 0);
     }
 
-    /// A snapshot an older build wrote loads at format 1 and stays that way
-    /// while it is merely read, but a `finish` that folds an omission into it
-    /// must save the format that describes the omission. Recording it under a
-    /// format that claims omissions cannot exist would hand the next reader a
-    /// lie about the state it just read.
     #[test]
     fn finishing_a_legacy_snapshot_writes_the_current_format() {
         let env = env();
@@ -1589,8 +1457,6 @@ mod tests {
         produce(&env, &mut run, "a", "v1", "alpha");
         run.finish().unwrap();
 
-        // Stand in for what an older build left behind: the same content,
-        // format 1, as if written before omissions existed.
         let mut legacy = snapshot_of(&env);
         legacy.format = 1;
         legacy.save(&env.state.join(SNAPSHOT_FILE)).unwrap();
@@ -1619,7 +1485,7 @@ mod tests {
 
         let (run, report) = open(&env, "fp", &[("a", "v2")]);
         assert_eq!(pending(&report), actions(&[("a", Action::Process)]));
-        drop(run); // the state lock lives as long as the run binding
+        drop(run);
 
         let (_run, report) = open(&env, "parser-2", &all);
         assert_eq!(
@@ -1635,7 +1501,7 @@ mod tests {
         let all = [("a", "v1")];
         let (mut run, _) = open(&env, "fp", &all);
         run.skip("a", "v1", "unsupported type").unwrap();
-        drop(run); // killed before finish
+        drop(run);
 
         let (run, report) = open(&env, "fp", &all);
         assert!(report.resumed);
@@ -1688,8 +1554,6 @@ mod tests {
             "the last good output is preserved"
         );
 
-        // Same source version, settings and retry policy: held, reported as
-        // a skip decision with its diagnostic, counted as a skip.
         let (_run, report) = StageRun::open(
             &env.state,
             held_spec(&env, Some("retry-1"), false, "fp"),
@@ -1716,10 +1580,8 @@ mod tests {
             snapshot.items["a"].version, "v1",
             "the failure and the v1 completion coexist"
         );
-        drop(_run); // the state lock lives as long as the run binding
+        drop(_run);
 
-        // A changed retry policy, a changed fingerprint, and an explicit
-        // retry all release it.
         for released in [
             held_spec(&env, Some("retry-1"), true, "fp"),
             held_spec(&env, Some("retry-2"), false, "fp"),
@@ -1767,7 +1629,6 @@ mod tests {
         );
         assert_eq!(snapshot.failed["a"].error, "corrupt");
 
-        // The failure is retried, not held.
         let (_run, report) = open(&env, "fp", &[("a", "v2")]);
         assert_eq!(pending(&report), actions(&[("a", Action::Retry)]));
     }
@@ -1807,7 +1668,6 @@ mod tests {
         assert!(snapshot.skipped.is_empty(), "the omission is cleared");
         assert!(snapshot.items.contains_key("kept"));
 
-        // Nothing is left to delete on the next run.
         let (_run, report) = open(&env, "fp", &[("kept", "v1")]);
         assert!(report.decisions.is_empty(), "{:?}", report.decisions);
     }
@@ -1819,8 +1679,6 @@ mod tests {
         produce(&env, &mut run, "a", "v1", "alpha");
         run.finish().unwrap();
 
-        // The item changes, fails badly enough to discard its output, and
-        // then disappears from the source entirely.
         let (mut run, _) = open(&env, "fp", &[("a", "v2")]);
         run.fail(
             "a",
@@ -1888,23 +1746,18 @@ mod tests {
                 "{key}: failures"
             );
         }
-        // A completion stands alone.
         assert!(snapshot.items.contains_key("a"));
         assert!(!snapshot.failed.contains_key("a"));
-        // A failure keeps the last good completion of the same item...
         assert!(snapshot.items.contains_key("i"));
         assert!(snapshot.failed.contains_key("i"));
         assert_eq!(snapshot.items["i"].version, "v1");
         assert_eq!(snapshot.failed["i"].version.as_deref(), Some("v2"));
-        // ...unless the failure discarded that output.
         assert!(!snapshot.items.contains_key("e"));
         assert!(snapshot.failed.contains_key("e"));
-        // A completion replaces an omission; an omission clears a failure.
         assert!(snapshot.items.contains_key("f"));
         assert!(!snapshot.skipped.contains_key("f"));
         assert!(snapshot.skipped.contains_key("h"));
         assert!(!snapshot.failed.contains_key("h"));
-        // The fingerprint state travels with the record it belongs to.
         assert_eq!(snapshot.items["a"].fingerprint, "fp");
         assert_eq!(snapshot.skipped["b"].fingerprint, "fp");
         assert!(snapshot.failed["d"].deferred);
@@ -1963,8 +1816,6 @@ mod tests {
         let (mut run, _) = open(&env, "fp", &[("a", "v1")]);
         produce(&env, &mut run, "a", "v1", "alpha");
         run.finish().unwrap();
-        // The output was damaged, so the same version is processed again and
-        // the parser fails badly enough to discard what is left of it.
         std::fs::write(env.out.join("a.md"), "damaged output").unwrap();
 
         let (mut run, report) = open(&env, "fp", &[("a", "v1")]);

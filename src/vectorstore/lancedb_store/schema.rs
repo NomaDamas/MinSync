@@ -1,6 +1,3 @@
-//! Arrow schema definition and conversions between [`Document`]/[`QueryHit`]
-//! values and Arrow record batches.
-
 use super::{
     to_store_error, DISTANCE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN,
     SPARSE_VALUES_COLUMN, VECTOR_COLUMN,
@@ -26,8 +23,6 @@ fn values_type() -> DataType {
     DataType::List(Arc::new(Field::new("item", DataType::Float32, true)))
 }
 
-/// The three nullable columns that hold a row's sparse vector and the model
-/// that produced it. All null means "not encoded yet".
 pub(super) fn sparse_fields() -> Vec<Field> {
     vec![
         Field::new(SPARSE_MODEL_COLUMN, DataType::Utf8, true),
@@ -134,8 +129,6 @@ pub(super) fn docs_to_batch(docs: &[Document], dim: usize) -> Result<RecordBatch
         strings(|doc| doc.content_hash.as_str()),
         strings(|doc| doc.seen_token.as_str()),
     ];
-    // A written row carries no sparse vector: when it replaces an old row,
-    // the old vector described old text. Sync encodes it afterwards.
     columns.extend(
         sparse_fields()
             .iter()
@@ -144,8 +137,6 @@ pub(super) fn docs_to_batch(docs: &[Document], dim: usize) -> Result<RecordBatch
     RecordBatch::try_new(schema(dim)?, columns).map_err(to_store_error)
 }
 
-/// `id` plus the three sparse columns, for a `merge_insert` that fills the
-/// sparse vectors of rows that already exist (every other column untouched).
 pub(super) fn sparse_rows_to_batch(
     model: &str,
     rows: &[&(String, SparseVector)],
@@ -184,8 +175,6 @@ pub(super) fn sparse_rows_to_batch(
     .map_err(to_store_error)
 }
 
-/// The vector held by one row of the two sparse list columns; `None` when
-/// either is null (the row is not encoded).
 fn sparse_at(indices: &ListArray, values: &ListArray, row: usize) -> Result<Option<SparseVector>> {
     if indices.is_null(row) || values.is_null(row) {
         return Ok(None);
@@ -211,7 +200,6 @@ fn list_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ListArray> {
         .ok_or_else(|| MinSyncError::VectorStore(format!("column {name} has unexpected type")))
 }
 
-/// `(content_hash, vector)` for every row of `batch` holding a sparse vector.
 pub(super) fn batch_to_hash_sparse(batch: &RecordBatch) -> Result<Vec<(String, SparseVector)>> {
     let hashes = string_col(batch, "content_hash")?;
     let indices = list_col(batch, SPARSE_INDICES_COLUMN)?;
@@ -225,8 +213,6 @@ pub(super) fn batch_to_hash_sparse(batch: &RecordBatch) -> Result<Vec<(String, S
     Ok(found)
 }
 
-/// Feed the rows of `batch` that hold a sparse vector to the counting scan of
-/// an index build.
 pub(super) fn count_sparse_batch(
     batch: &RecordBatch,
     builder: &mut crate::sparse::inverted::IndexBuilder,
@@ -248,8 +234,6 @@ pub(super) fn count_sparse_batch(
     Ok(())
 }
 
-/// Feed the rows of `batch` that hold a sparse vector to one pass of an index
-/// build.
 pub(super) fn add_sparse_batch(
     batch: &RecordBatch,
     builder: &mut crate::sparse::inverted::IndexBuilder,
@@ -272,9 +256,6 @@ pub(super) fn add_sparse_batch(
     Ok(())
 }
 
-/// Score every row of `batch` that holds a sparse vector against `query`,
-/// straight from the column buffers (no per-row allocation), and offer it to
-/// `top`. Rows without a vector are skipped.
 pub(super) fn score_sparse_batch(
     batch: &RecordBatch,
     query: &SparseVector,
@@ -300,7 +281,6 @@ pub(super) fn score_sparse_batch(
     Ok(())
 }
 
-/// Rows that still need encoding: `(id, path, content_hash, text)`.
 pub(super) fn batch_to_sparse_targets(
     batch: &RecordBatch,
 ) -> Result<Vec<crate::vectorstore::SparseTarget>> {
@@ -318,9 +298,6 @@ pub(super) fn batch_to_sparse_targets(
         .collect())
 }
 
-/// Batch holding only `id` plus the three metadata columns an update
-/// rewrites. Used as a partial-schema `merge_insert` source so matched rows
-/// keep their vector, text and every other column untouched.
 pub(super) fn updates_to_batch(updates: &[&DocumentUpdate]) -> Result<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Utf8, false),
@@ -388,8 +365,6 @@ pub(super) fn batch_to_documents(batch: &RecordBatch) -> Result<Vec<Document>> {
     Ok(docs)
 }
 
-/// Chunks of `batch` without their dense vector, each with the sparse vector
-/// and model it holds (if any). `batch` must not include the vector column.
 pub(super) fn batch_to_stored_chunks(
     batch: &RecordBatch,
 ) -> Result<Vec<crate::vectorstore::StoredChunk>> {
@@ -473,9 +448,6 @@ pub(super) fn batch_to_query_hits(batch: &RecordBatch) -> Result<Vec<QueryHit>> 
             heading_path: headings.value(row).to_string(),
             chunk_type: chunk_types.value(row).to_string(),
             text: texts.value(row).to_string(),
-            // LanceDB returns cosine distance (lower is better). The
-            // VectorStore contract requires similarity scores (higher is
-            // better), matching the in-memory store, so reconcile here.
             score: 1.0 - distance,
             content_hash: hashes.value(row).to_string(),
         });
@@ -483,8 +455,6 @@ pub(super) fn batch_to_query_hits(batch: &RecordBatch) -> Result<Vec<QueryHit>> 
     Ok(hits)
 }
 
-/// Hits for the chosen ids, in the order of `scored`: each hit takes its
-/// score from `scored` and its metadata from `batch`.
 pub(super) fn batch_to_scored_hits(
     batch: &RecordBatch,
     scored: &HashMap<String, f32>,

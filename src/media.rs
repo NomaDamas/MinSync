@@ -1,13 +1,3 @@
-//! Audio and video files as time windows.
-//!
-//! EmbeddingGemma 2 reads at most 30 s of audio and 32 frames of video per input, so a long
-//! recording is not one vector: it is a run of overlapping windows, each embedded on its own and
-//! stored as a row of its own whose `heading_path` is `path#t=START,END` (seconds, the W3C media
-//! fragment form), so a hit says which part of the file matched.
-//!
-//! This module is the part that needs no model: which files are media, how a duration is cut
-//! into windows, the name and hash of a window, and cutting a window out of a file with `ffmpeg`.
-
 use crate::embedder::{MediaInput, MediaKind};
 use crate::error::{MinSyncError, Result};
 use serde::{Deserialize, Serialize};
@@ -16,23 +6,16 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// Chunk types of audio and video window rows.
 pub const AUDIO_CHUNK_TYPE: &str = "audio";
 pub const VIDEO_CHUNK_TYPE: &str = "video";
 
-/// How media files are cut into windows (`[media]` in `config.toml`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MediaConfig {
-    /// Length of one window in seconds. The model reads at most 30 s of audio and 32 frames
-    /// (1 per second) of video.
     #[serde(default = "default_window_seconds")]
     pub window_seconds: u64,
-    /// Seconds two neighbouring windows share, so something said or shown on a boundary is whole
-    /// in one of them.
     #[serde(default = "default_overlap_seconds")]
     pub overlap_seconds: u64,
-    /// Most windows one file may have; the rest of a longer file is not indexed (with a warning).
     #[serde(default = "default_max_windows")]
     pub max_windows: usize,
 }
@@ -40,7 +23,6 @@ pub struct MediaConfig {
 pub const DEFAULT_WINDOW_SECONDS: u64 = 30;
 pub const DEFAULT_OVERLAP_SECONDS: u64 = 5;
 pub const DEFAULT_MAX_WINDOWS: usize = 480;
-/// The model's own limits: 30 s of audio, 32 video frames at 1 per second.
 pub const MAX_WINDOW_SECONDS: u64 = 30;
 
 fn default_window_seconds() -> u64 {
@@ -86,21 +68,18 @@ impl MediaConfig {
     }
 }
 
-/// A span of a file, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
     pub start_ms: u64,
     pub end_ms: u64,
 }
 
-/// A window of a media file that is still to be cut and embedded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaWindow {
     pub kind: MediaKind,
     pub window: Window,
 }
 
-/// The kind of media a path is, by extension.
 pub fn media_kind_for_path(path: &str) -> Option<MediaKind> {
     let ext = Path::new(path)
         .extension()
@@ -113,7 +92,6 @@ pub fn media_kind_for_path(path: &str) -> Option<MediaKind> {
     }
 }
 
-/// The chunk type of rows made from `kind`.
 pub fn chunk_type_for(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Audio => AUDIO_CHUNK_TYPE,
@@ -121,7 +99,6 @@ pub fn chunk_type_for(kind: MediaKind) -> &'static str {
     }
 }
 
-/// The media kind a row's chunk type names.
 pub fn kind_for_chunk_type(chunk_type: &str) -> Option<MediaKind> {
     match chunk_type {
         AUDIO_CHUNK_TYPE => Some(MediaKind::Audio),
@@ -130,10 +107,6 @@ pub fn kind_for_chunk_type(chunk_type: &str) -> Option<MediaKind> {
     }
 }
 
-/// Cut `duration_ms` into windows of `config.window_seconds` that start every
-/// `window - overlap` seconds, the last one ending at the end of the file. A file shorter than a
-/// window is one window; one shorter than [`MIN_DURATION_MS`] has none. Past `config.max_windows`
-/// the rest is dropped: the second value says how many windows that was.
 pub fn plan_windows(duration_ms: u64, config: &MediaConfig) -> (Vec<Window>, usize) {
     if duration_ms < MIN_DURATION_MS {
         return (Vec::new(), 0);
@@ -161,7 +134,6 @@ pub fn plan_windows(duration_ms: u64, config: &MediaConfig) -> (Vec<Window>, usi
     (windows, dropped)
 }
 
-/// Hex SHA-256 of the file at `path`, read in pieces.
 pub fn hash_file(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
@@ -177,8 +149,6 @@ pub fn hash_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Whether `ffmpeg` and `ffprobe` run. Checked once; without them media files are left alone
-/// (they are not text, so they stay as ignored as before) and a warning says why.
 pub fn tools_available() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
@@ -200,7 +170,6 @@ pub fn tools_available() -> bool {
     })
 }
 
-/// The `ffmpeg` binary: `INL_FFMPEG` (the same variable `inl` reads), else `ffmpeg` on `PATH`.
 pub fn ffmpeg_binary() -> String {
     std::env::var("INL_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
 }
@@ -221,7 +190,6 @@ fn media_error(path: &Path, what: &str) -> MinSyncError {
     MinSyncError::Embedding(format!("{}: {what}", path.display()))
 }
 
-/// Length of the media in `path`, in milliseconds.
 pub fn probe_duration_ms(path: &Path) -> Result<u64> {
     let output = Command::new(ffprobe_binary())
         .args([
@@ -256,11 +224,8 @@ pub fn probe_duration_ms(path: &Path) -> Result<u64> {
     Ok((seconds * 1000.0) as u64)
 }
 
-/// Widest a cut video frame is; the model resizes a frame to about this anyway.
 const VIDEO_MAX_WIDTH: u32 = 768;
 
-/// Cut `window` out of the media at `path`: audio as 16 kHz mono WAV, video as a small MP4 of 1
-/// frame per second without sound (what the model reads from a video anyway).
 pub fn cut_window(path: &Path, window: &MediaWindow) -> Result<MediaInput> {
     let (extension, mime) = match window.kind {
         MediaKind::Audio => (".wav", "audio/wav"),
@@ -277,7 +242,6 @@ pub fn cut_window(path: &Path, window: &MediaWindow) -> Result<MediaInput> {
     );
     let codecs: &[&str] = match window.kind {
         MediaKind::Audio => &["pcm_s16le"],
-        // A build without libx264 still has the MPEG-4 encoder.
         MediaKind::Video => &["libx264", "mpeg4"],
     };
     let mut last = String::new();
@@ -309,9 +273,6 @@ pub fn cut_window(path: &Path, window: &MediaWindow) -> Result<MediaInput> {
             .output()
             .map_err(|error| media_error(path, &format!("ffmpeg did not run: {error}")))?;
         let bytes = std::fs::read(out.path())?;
-        // A window past the end of the file is a successful, empty cut: a WAV header (78 bytes) or
-        // an MP4 with no frames (262 bytes). Half a second of 16 kHz audio is 16 000 bytes; a
-        // single encoded frame is over 1 000.
         let smallest = match window.kind {
             MediaKind::Audio => 16_000,
             MediaKind::Video => 1_000,
@@ -338,10 +299,8 @@ pub fn cut_window(path: &Path, window: &MediaWindow) -> Result<MediaInput> {
     ))
 }
 
-/// A file shorter than this has no window (the audio front end needs a full frame).
 pub const MIN_DURATION_MS: u64 = 500;
 
-/// `path#t=START,END`, seconds with up to three decimals and no trailing zeros.
 pub fn window_heading(path: &str, window: Window) -> String {
     format!(
         "{path}#t={},{}",
@@ -379,7 +338,6 @@ fn parse_seconds(text: &str) -> Option<u64> {
         .checked_add(millis)
 }
 
-/// The window a heading names, and the path before it.
 pub fn parse_window_heading(heading: &str) -> Option<(&str, Window)> {
     let (path, times) = heading.rsplit_once("#t=")?;
     let (start, end) = times.split_once(',')?;
@@ -387,9 +345,6 @@ pub fn parse_window_heading(heading: &str) -> Option<(&str, Window)> {
     (end_ms > start_ms).then_some((path, Window { start_ms, end_ms }))
 }
 
-/// Identity of a window's content: the file's hash and everything about how it was cut, so a
-/// changed file, or a changed `[media]` setting, makes new windows and an unchanged window is
-/// found again.
 pub fn window_content_hash(
     file_hash: &str,
     kind: MediaKind,
@@ -468,7 +423,6 @@ mod tests {
 
     #[test]
     fn a_long_file_is_overlapping_windows_that_end_at_its_end() {
-        // 30 s windows every 25 s over 80 s: 0-30, 25-55, 50-80.
         let (windows, dropped) = plan_windows(80_000, &MediaConfig::default());
         assert_eq!(dropped, 0);
         assert_eq!(
@@ -488,7 +442,6 @@ mod tests {
                 },
             ]
         );
-        // 31 s: the second window is the last 6 s (25 s..31 s), it still holds new material.
         let (windows, _) = plan_windows(31_000, &MediaConfig::default());
         assert_eq!(windows.len(), 2);
         assert_eq!(
@@ -513,7 +466,6 @@ mod tests {
                 assert!(window.end_ms > window.start_ms);
             }
             for pair in windows.windows(2) {
-                // The next window starts inside the previous one, by exactly the overlap.
                 assert_eq!(pair[0].end_ms - pair[1].start_ms, 4_000, "{pair:?}");
             }
         }
@@ -523,7 +475,6 @@ mod tests {
     fn past_max_windows_the_rest_is_counted_not_indexed() {
         let (windows, dropped) = plan_windows(3_600_000, &cfg(30, 5, 10));
         assert_eq!(windows.len(), 10);
-        // 1 h at a 25 s stride is 144 windows.
         assert_eq!(dropped, 134);
     }
 
@@ -550,7 +501,6 @@ mod tests {
             parse_window_heading("x.mp4#t=0.001,1.234"),
             Some(("x.mp4", odd))
         );
-        // A `#` in the name is not the fragment.
         let hash = "notes #1/a.mp3";
         assert_eq!(
             parse_window_heading(&window_heading(hash, w)),
@@ -599,7 +549,6 @@ mod tests {
                 }
             )
         );
-        // The cap on how many windows a file may have does not change a window.
         assert_eq!(
             base,
             window_content_hash("abc", MediaKind::Audio, &cfg(30, 5, 7), w)
@@ -677,7 +626,6 @@ mod tests {
         assert_eq!(cut.kind, MediaKind::Audio);
         assert_eq!(&cut.bytes[..4], b"RIFF");
         assert_eq!(cut.mime.as_deref(), Some("audio/wav"));
-        // 5.5 s of 16-bit mono at 16 kHz is 176 000 bytes plus the header.
         let samples = cut.bytes.len().saturating_sub(44);
         assert!((170_000..=182_000).contains(&samples), "{samples}");
     }

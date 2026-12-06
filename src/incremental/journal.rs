@@ -1,31 +1,3 @@
-//! The durable run ledger: an append-only log of per-item outcomes.
-//!
-//! `cursor.json`/`manifest.json` (or a stage snapshot) only move once a whole
-//! run finishes, so a run killed after hours of work used to restart from
-//! zero. The journal sits next to them and records progress as it happens:
-//!
-//! - line 1: a [`RunHeader`] identifying the run (corpus, stage, mode,
-//!   baseline, processing fingerprint, token, creation time, format);
-//! - every following line: one [`Record`] — an item whose output commit
-//!   already returned, with the source version that was processed.
-//!
-//! A record is appended only **after** the stage's output commit succeeded,
-//! so a recorded item is always safe to skip. The loader is deliberately
-//! suspicious: a torn final line (kill mid-append) is ignored, any other
-//! malformed line discards the whole ledger, and an absent or invalid ledger
-//! just means the next run redoes the work. It never means "work completed".
-//!
-//! Logs written before this module existed (`path` / `content_hash` records,
-//! `sync_token` / `manifest_hash_from` / `config_fingerprint` header) are read
-//! through serde aliases, so an upgrade resumes an interrupted run.
-//!
-//! Besides `committed`, `deleted` and `failed`, a record can say `skipped`
-//! (the host deliberately omitted the item: no output, and none is expected
-//! while its source version and the run fingerprint hold) and a failure can be
-//! `deferred` (held until the source, the settings or the retry policy
-//! change, or the host asks for a retry) or `discard_output` (it threw the
-//! item's previous completion and output away).
-
 use super::fsio::atomic_write;
 use crate::error::{MinSyncError, Result};
 use serde::{Deserialize, Serialize};
@@ -36,39 +8,28 @@ use std::path::Path;
 
 pub const JOURNAL_FILE: &str = "progress.jsonl";
 
-/// Ledger format written by this build. Logs from before the field existed
-/// are format 1; format 2 added the stage header; format 3 added deliberate
-/// omission (`skipped`) records and the deferred/discard failure fields. A
-/// log from a newer build is not trusted.
 pub const FORMAT_VERSION: u32 = 3;
 
 fn legacy_format() -> u32 {
     1
 }
 
-/// Only the vector indexer wrote ledgers before stages had names.
 fn legacy_stage() -> String {
     "vector".to_string()
 }
 
-/// First line of a ledger: which run it belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHeader {
     #[serde(default = "legacy_format")]
     pub format: u32,
-    /// Corpus identity.
     pub source_id: String,
-    /// Stage identity (`vector`, a materialization stage's name, ...).
     #[serde(default = "legacy_stage")]
     pub stage: String,
     #[serde(alias = "sync_token")]
     pub run_token: String,
-    /// Full run (every item reprocessed) rather than incremental.
     pub full: bool,
-    /// Hash of the committed snapshot/manifest the run diffed against.
     #[serde(alias = "manifest_hash_from")]
     pub baseline: String,
-    /// Hash of every setting that changes what the stage writes for an item.
     #[serde(alias = "config_fingerprint")]
     pub fingerprint: String,
     #[serde(default)]
@@ -76,7 +37,6 @@ pub struct RunHeader {
 }
 
 impl RunHeader {
-    /// Header of a fresh run: new token, current time, current format.
     pub fn new(
         stage: &str,
         source_id: &str,
@@ -96,20 +56,12 @@ impl RunHeader {
         }
     }
 
-    /// Whether a ledger with this header may be resumed by a run described
-    /// by `current`. The token, creation time and format say *which* run
-    /// wrote it, not *what* it computed, so they are not compared.
     pub fn resumes(&self, current: &RunHeader) -> bool {
         self.resumes_baseline(&current.source_id, &current.stage, &current.baseline)
             && self.full == current.full
             && self.fingerprint == current.fingerprint
     }
 
-    /// Whether a ledger belongs to the same stage and corpus and diffed
-    /// against the same committed state as `baseline`. Weaker than
-    /// [`RunHeader::resumes`]: a read-only view of a stage has no
-    /// fingerprint of its own and still wants the running run's durable
-    /// records, but never an unrelated run's.
     pub fn resumes_baseline(&self, source_id: &str, stage: &str, baseline: &str) -> bool {
         self.source_id == source_id && self.stage == stage && self.baseline == baseline
     }
@@ -122,56 +74,37 @@ pub fn new_run_token() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// The stage's output for this source version is durable.
     Committed,
-    /// The item's output was removed because its source is confirmed gone.
     Deleted,
-    /// The item was deliberately omitted: no output, and none is expected
-    /// while its source version and the run fingerprint stay the same.
     Skipped,
-    /// Processing failed; nothing was committed. Never counts as done.
     Failed,
 }
 
-/// Identity of a committed output file, so a completion can later be
-/// checked against what is actually on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputRef {
-    /// Path relative to the stage's output root.
     pub path: String,
     pub size: u64,
-    /// `sha256:<hex>` of the file content.
     pub digest: String,
-    /// Modification time at commit; `0` = unknown (always re-hash).
     #[serde(default)]
     pub mtime_ns: u128,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Record {
-    /// Item key: a normalized relative path or a host-provided document id.
     pub item: String,
-    /// Source version the work was done for (`None` for a deletion).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub outcome: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputRef>,
-    /// Failure diagnostic, or the reason of a deliberate omission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Deliberate omission reason (`outcome == Skipped`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The failure is deferred: it is not retried for the same source
-    /// version, run fingerprint and retry fingerprint.
     #[serde(skip_serializing_if = "is_false")]
     pub deferred: bool,
-    /// The retry fingerprint in effect when the failure was deferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_fingerprint: Option<String>,
-    /// The failure throws away the item's previous completion and output,
-    /// instead of leaving the last good output in place.
     #[serde(skip_serializing_if = "is_false")]
     pub discard_output: bool,
 }
@@ -213,8 +146,6 @@ impl Record {
         }
     }
 
-    /// A deliberate, successful omission: the item has no output and none is
-    /// expected until its source version or the run fingerprint changes.
     pub fn skipped(item: impl Into<String>, version: impl Into<String>, reason: &str) -> Self {
         Self {
             item: item.into(),
@@ -237,7 +168,6 @@ impl Record {
         Self::failed_with(item, version, error, false, None, false)
     }
 
-    /// A failure with the defer/discard options of the stage protocol.
     pub fn failed_with(
         item: impl Into<String>,
         version: Option<&str>,
@@ -260,8 +190,6 @@ impl Record {
     }
 }
 
-/// On-disk record, including the pre-core shape (`path`, `content_hash`, no
-/// `outcome`: a hash means committed, `null` means deleted).
 #[derive(Deserialize)]
 struct RawRecord {
     #[serde(alias = "path")]
@@ -314,29 +242,16 @@ impl Record {
     }
 }
 
-/// Whether the ledger holds a completion for an item at a given version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// Recorded as committed (or deleted) with exactly this version.
     Committed,
-    /// Recorded for a different version: the item changed since, and the
-    /// earlier output may still be in the store/output root.
     Superseded,
     Unseen,
 }
 
-/// A parsed ledger: the latest completion, deliberate omission and failure
-/// per item.
-///
-/// Completions, omissions and failures are tracked separately so a failure
-/// never erases the record of an earlier commit (that output is still there
-/// and still has to be reconciled), a later commit or omission clears the
-/// failure, and a deferred failure is held without forgetting that the item
-/// has a last good output.
 #[derive(Debug, Clone)]
 pub struct Ledger {
     pub header: RunHeader,
-    /// The file ended in a record that never got its newline.
     pub torn_tail: bool,
     done: BTreeMap<String, Record>,
     skipped: BTreeMap<String, Record>,
@@ -368,8 +283,6 @@ impl Ledger {
             }
             Outcome::Failed => {
                 if record.discard_output {
-                    // The failure threw the previous completion away, so it
-                    // must not survive in the ledger either.
                     self.done.remove(&record.item);
                     self.skipped.remove(&record.item);
                 }
@@ -378,24 +291,18 @@ impl Ledger {
         }
     }
 
-    /// Latest committed/deleted record of `item`.
     pub fn done(&self, item: &str) -> Option<&Record> {
         self.done.get(item)
     }
 
-    /// Latest deliberate omission of `item`, unless a later record replaced
-    /// or discarded it.
     pub fn skipped(&self, item: &str) -> Option<&Record> {
         self.skipped.get(item)
     }
 
-    /// Latest failure of `item` that no later commit/delete cleared.
     pub fn failed(&self, item: &str) -> Option<&Record> {
         self.failed.get(item)
     }
 
-    /// Whether `item` was already written with exactly `version`
-    /// (`None` = deletion).
     pub fn status(&self, item: &str, version: Option<&str>) -> Status {
         match self.done.get(item) {
             None => Status::Unseen,
@@ -416,7 +323,6 @@ impl Ledger {
         }
     }
 
-    /// Every held record, completions first, each group in item order.
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.done
             .values()
@@ -429,18 +335,14 @@ impl Ledger {
     }
 }
 
-/// Result of reading a ledger file.
 #[derive(Debug)]
 pub enum Load {
     Absent,
-    /// Present but untrustworthy; the reason is for diagnostics. Callers
-    /// redo the work.
     Invalid(String),
     Loaded(Box<Ledger>),
 }
 
 impl Load {
-    /// The ledger, logging why an unusable one is being discarded.
     pub fn into_ledger(self, path: &Path) -> Option<Ledger> {
         match self {
             Load::Loaded(ledger) => Some(*ledger),
@@ -457,16 +359,11 @@ impl Load {
     }
 }
 
-/// Append handle on a ledger file.
 pub struct Journal {
     file: File,
 }
 
 impl Journal {
-    /// Atomically (re)write the ledger as header + `carried`, then keep it
-    /// open for appending. Rewriting (instead of appending to what is on
-    /// disk) also drops a torn tail, so a new record can never be glued onto
-    /// half a line.
     pub fn create(path: &Path, header: &RunHeader, carried: Option<&Ledger>) -> Result<Self> {
         let mut content = serde_json::to_string(header)?;
         content.push('\n');
@@ -479,8 +376,6 @@ impl Journal {
         Ok(Self { file })
     }
 
-    /// Durably record `records`, one fsync for the whole slice. Call this
-    /// only after the corresponding output commits have returned.
     pub fn append(&mut self, records: &[Record]) -> Result<()> {
         if records.is_empty() {
             return Ok(());
@@ -531,7 +426,7 @@ impl Journal {
         let mut ledger = Ledger::new(header);
         for (index, line) in lines.enumerate() {
             if !line.ends_with('\n') {
-                ledger.torn_tail = true; // torn final append
+                ledger.torn_tail = true;
                 break;
             }
             match Record::parse(line.trim_end()) {
@@ -558,9 +453,6 @@ thread_local! {
     static APPEND_FAULT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Test-only crash injection: after `successful` more non-empty appends on
-/// this thread, the next append fails before writing anything, as if the
-/// process died after the output commit and before its record.
 #[cfg(test)]
 pub(crate) fn fail_append_after(successful: usize) {
     APPEND_FAULT.with(|fault| fault.set(Some(successful)));
@@ -704,8 +596,6 @@ mod tests {
 
     #[test]
     fn a_complete_looking_torn_record_without_newline_is_not_trusted() {
-        // The last line parses but never got its newline: the append that
-        // wrote it may not have finished, so it must not count as done.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = log_path(&dir);
         let header_line = serde_json::to_string(&header()).expect("header");
@@ -755,8 +645,6 @@ mod tests {
 
     #[test]
     fn an_unsupported_older_ledger_format_is_not_trusted() {
-        // Logs from before the field existed are format 1 (the serde
-        // default); an explicit 0 never existed and must not be trusted.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = log_path(&dir);
         let mut zero = header();

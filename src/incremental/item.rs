@@ -1,15 +1,8 @@
-//! Item identity and path hygiene at the host boundary.
-//!
-//! An item key is a normalized relative path or a host-provided document id.
-//! The core never turns a key into a file path, but a host might, so the
-//! rules are strict enough that a key can never traverse out of a directory.
-
 use crate::error::{MinSyncError, Result};
 use std::path::{Component, Path};
 
 const MAX_BYTES: usize = 4096;
 
-/// Why `value` is not a normalized relative identifier, if it is not.
 fn relative_problem(value: &str) -> Option<&'static str> {
     if value.is_empty() {
         return Some("is empty");
@@ -32,7 +25,6 @@ fn relative_problem(value: &str) -> Option<&'static str> {
     None
 }
 
-/// Check a host-supplied item key.
 pub fn validate_item_key(key: &str) -> Result<()> {
     match relative_problem(key) {
         None => Ok(()),
@@ -43,8 +35,6 @@ pub fn validate_item_key(key: &str) -> Result<()> {
     }
 }
 
-/// Check an output path (relative to the output root) before it is joined
-/// to anything.
 pub fn validate_output_path(path: &str) -> Result<()> {
     let problem = relative_problem(path).or_else(|| {
         // A string that looks relative can still be a drive prefix on

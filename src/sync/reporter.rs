@@ -1,19 +1,3 @@
-//! Machine-readable progress stream for a running sync (`--progress jsonl`).
-//!
-//! One JSON object per line, flushed per event, so a host that spawned
-//! `minsync` can read progress while the run is still going. Events:
-//!
-//! - `start`: before the first batch; totals and run flavour.
-//! - `batch`: one per committed batch.
-//! - `heartbeat`: only when no other event was emitted for the heartbeat
-//!   interval, so the gap between events never exceeds it. A dedicated
-//!   thread emits it, so a blocking store commit or checkpoint cannot
-//!   silence it; compare `processed` between heartbeats to tell a slow run
-//!   from a stuck one.
-//! - `done`: last event, counters equal the final result.
-//!
-//! This is unrelated to [`super::progress`], the crash-resume log.
-
 use crate::types::{FileFailure, FileStage, SyncResult};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -24,18 +8,15 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// What `start` reports about the run.
 pub(super) struct RunStart<'a> {
     pub started: Instant,
     pub total: usize,
     pub resumed: usize,
     pub full: bool,
     pub dry_run: bool,
-    /// `None` when the run writes nothing (dry run, already up to date).
     pub sync_token: Option<&'a str>,
 }
 
-/// Default `--progress-heartbeat-seconds`.
 pub const DEFAULT_HEARTBEAT_SECONDS: u64 = 5;
 
 #[derive(Debug, Serialize)]
@@ -46,7 +27,6 @@ enum ProgressEvent<'a> {
         resumed: usize,
         full: bool,
         dry_run: bool,
-        /// `null` when the run writes nothing (dry run, already up to date).
         sync_token: Option<&'a str>,
     },
     Batch {
@@ -93,9 +73,6 @@ struct Sinks {
 }
 
 impl Sinks {
-    /// Write one event to every sink. A sink that fails (host closed the
-    /// pipe, disk full) is dropped with one warning; progress is advisory and
-    /// must never abort the sync.
     fn emit(&mut self, event: &ProgressEvent<'_>) {
         let mut line = match serde_json::to_vec(event) {
             Ok(line) => line,
@@ -130,7 +107,6 @@ impl Shared {
     }
 }
 
-/// Stops and joins the heartbeat thread when dropped.
 struct Heartbeat {
     stop: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
@@ -152,8 +128,6 @@ pub struct ProgressReporter {
 }
 
 impl ProgressReporter {
-    /// `writers` receive every event; `heartbeat` bounds the gap between
-    /// events once the run has started.
     pub fn new(writers: Vec<Box<dyn Write + Send>>, heartbeat: Duration) -> Self {
         let now = Instant::now();
         Self {
@@ -171,7 +145,6 @@ impl ProgressReporter {
         }
     }
 
-    /// Emit `start`; heartbeat only while the run writes (has a sync token).
     pub(super) fn start(&self, run: RunStart<'_>) {
         let RunStart {
             started,
@@ -200,7 +173,6 @@ impl ProgressReporter {
         }
     }
 
-    /// One skipped file (skip-and-record), emitted as soon as it is known.
     pub(super) fn file_failed(&self, failure: &FileFailure) {
         self.shared.lock().emit(&ProgressEvent::FileFailed {
             path: &failure.path,
@@ -209,8 +181,6 @@ impl ProgressReporter {
         });
     }
 
-    /// `processed` counts resumed files too, like the `total` it is
-    /// compared with.
     pub(super) fn batch(&self, processed: usize, path_first: &str, path_last: &str) {
         self.shared.processed.store(processed, Ordering::Relaxed);
         let mut sinks = self.shared.lock();
@@ -224,12 +194,10 @@ impl ProgressReporter {
         });
     }
 
-    /// Stop heartbeating without emitting `done` (the run failed).
     pub(super) fn abort(&self) {
         drop(self.heartbeat.lock().take());
     }
 
-    /// Stop heartbeating and emit the last event.
     pub(super) fn done(&self, result: &SyncResult, total: usize) {
         drop(self.heartbeat.lock().take());
         self.shared.lock().emit(&ProgressEvent::Done {
@@ -266,7 +234,6 @@ impl ProgressReporter {
                 match stopped.recv_timeout(wait) {
                     Err(RecvTimeoutError::Timeout) => {
                         let mut sinks = shared.lock();
-                        // A batch event may have landed while waiting.
                         if sinks.last_emit.elapsed() >= interval {
                             let elapsed_ms = sinks.started.elapsed().as_millis();
                             sinks.emit(&ProgressEvent::Heartbeat {
@@ -276,7 +243,6 @@ impl ProgressReporter {
                             });
                         }
                     }
-                    // Sender dropped (or a stray message): the run is over.
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                 }
             })
@@ -355,8 +321,6 @@ mod tests {
             ProgressReporter::new(vec![Box::new(capture.clone())], Duration::from_millis(60));
         let started = Instant::now();
         reporter.start(run(started, 10, 3, false, false, Some("tok")));
-        // Wait for the observable condition, not a fixed time: a loaded CI
-        // runner can starve the heartbeat thread for far longer than 200ms.
         let deadline = Instant::now() + Duration::from_secs(30);
         while capture
             .events()
@@ -387,7 +351,6 @@ mod tests {
             .filter(|e| e["event"] == "heartbeat")
             .collect();
         assert!(heartbeats.len() >= 2, "got {events:?}");
-        // Quiet period: counters carry the resumed baseline.
         assert_eq!(heartbeats[0]["processed"], 3);
         assert_eq!(heartbeats[0]["total"], 10);
         let batch = events

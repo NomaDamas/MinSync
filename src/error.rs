@@ -11,10 +11,6 @@ pub enum MinSyncError {
     #[error("another sync is in progress")]
     LockFailed,
 
-    /// The configured dense embedder is not the one that built the stored
-    /// vectors (or a rebuild toward another one was interrupted). Mixing the
-    /// two would make every dense score meaningless, so the index is refused
-    /// until `minsync sync --reembed` rebuilds it.
     #[error(
         "the embedder changed since this index was built ({why}) — run `minsync sync --reembed` \
          to rebuild every vector with the configured embedder (stored chunk text and sparse \
@@ -25,8 +21,6 @@ pub enum MinSyncError {
     #[error("never synced — run `minsync sync --full` first")]
     NeverSynced,
 
-    /// A sparse or hybrid query against an index whose rows were not all
-    /// encoded by the configured sparse model.
     #[error("sparse index is not ready: {0} — run `minsync sync`")]
     SparseNotReady(String),
 
@@ -63,8 +57,6 @@ pub enum MinSyncError {
     #[error("{0}")]
     Other(String),
 
-    /// A refusal by the incremental core or the materialization protocol,
-    /// with a stable machine-readable `code` (see `incremental::stage`).
     #[error("{message}")]
     Stage { code: &'static str, message: String },
 }
@@ -91,11 +83,6 @@ impl MinSyncError {
 
 pub type Result<T> = std::result::Result<T, MinSyncError>;
 
-/// Inference engines (`im-not-llm`) report their own error type; this keeps
-/// each class where MinSync's callers and exit codes expect it: a deadline is
-/// still [`MinSyncError::Timeout`] (exit 7), a bad setting is still
-/// [`MinSyncError::Config`], and every load or forward-pass failure is still
-/// [`MinSyncError::Embedding`] (exit 5).
 impl From<inl_core::InlError> for MinSyncError {
     fn from(error: inl_core::InlError) -> Self {
         use inl_core::InlError;

@@ -1,7 +1,3 @@
-//! Dedicated worker thread that owns the LanceDB connection. The public
-//! store communicates over an mpsc command channel so the blocking LanceDB
-//! runtime never nests inside a caller's tokio runtime.
-
 use super::inner::LanceDbInner;
 use super::{to_store_error, IndexingConfig};
 use crate::error::Result;

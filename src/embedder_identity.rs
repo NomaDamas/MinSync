@@ -1,41 +1,22 @@
-//! What a stored dense vector depends on, recorded so a changed embedder is
-//! noticed instead of silently mixed into an index built by another one.
-//!
-//! Two vectors are comparable only when the same model produced them from
-//! the same text: the model id, the output width, and the prefix prepended to
-//! passages all change the vector. Everything else in `[embedder]` (device,
-//! dtype, batch size, timeouts, the *query* prefix) either leaves the vector
-//! alone to within noise or only matters at query time, so it is not part of
-//! the identity.
-
 use crate::config::Config;
 use crate::embedder::Embedder;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
-/// The embedder a set of stored vectors was built with.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmbedderIdentity {
-    /// The id the embedder reports (provider prefix stripped), as in
-    /// `Cursor::embedder_id`.
     pub model: String,
-    /// Width of the stored vector column.
     pub dimension: usize,
-    /// Prefix prepended to every passage before embedding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passage_prefix: Option<String>,
 }
 
 impl EmbedderIdentity {
-    /// The identity the configuration asks for, without building the
-    /// embedder (so a query can be checked before any model is loaded).
     pub fn from_config(config: &Config) -> Result<Self> {
         let model = crate::config::model_of_embedder_id(&config.embedder.id);
         Self::with_model(config, model.to_string())
     }
 
-    /// Like [`Self::from_config`], with the model id the live `embedder`
-    /// reports (what a sync records in the cursor).
     pub fn of(config: &Config, embedder: &dyn Embedder) -> Result<Self> {
         Self::with_model(config, embedder.id().to_string())
     }
@@ -44,7 +25,6 @@ impl EmbedderIdentity {
         Ok(Self {
             model,
             dimension: configured_dimension(config)?,
-            // An empty prefix prepends nothing, exactly like no prefix.
             passage_prefix: config
                 .embedder
                 .passage_prefix
@@ -53,7 +33,6 @@ impl EmbedderIdentity {
         })
     }
 
-    /// Why `self` (stored) cannot serve `wanted`, or `None` when it can.
     pub fn difference(&self, wanted: &Self) -> Option<String> {
         let mut changes = Vec::new();
         if self.model != wanted.model {
@@ -76,7 +55,6 @@ impl EmbedderIdentity {
     }
 }
 
-/// Width of the vector column the configuration asks for.
 pub fn configured_dimension(config: &Config) -> Result<usize> {
     if config.is_sparse_only() {
         return Ok(crate::config::SPARSE_ONLY_DIMENSION);
@@ -86,9 +64,6 @@ pub fn configured_dimension(config: &Config) -> Result<usize> {
     ))
 }
 
-/// Width of the dense vector column the index actually holds: what its
-/// cursor recorded, else what the configuration says (an index written
-/// before identities were recorded).
 pub fn stored_dimension(minsync_dir: &std::path::Path, config: &Config) -> Result<usize> {
     let recorded = crate::state::Cursor::load(&minsync_dir.join("cursor.json"))
         .ok()

@@ -1,6 +1,3 @@
-//! The sparse inverted index through the store: every answer must equal the
-//! scan's, and the index must never answer for a table it does not describe.
-
 use super::*;
 use crate::sparse::SparseVector;
 use tempfile::TempDir;
@@ -24,8 +21,6 @@ fn sv(pairs: &[(u32, f32)]) -> SparseVector {
     SparseVector::from_pairs(pairs.iter().copied())
 }
 
-/// A store that indexes from the first row on, with a tiny memory budget so
-/// the writer runs many passes.
 fn indexed_store() -> (TempDir, LanceDbStore) {
     let dir = tempfile::tempdir().expect("create tempdir");
     let store = LanceDbStore::open_with_indexing(
@@ -59,7 +54,6 @@ fn ranked(hits: &[crate::vectorstore::QueryHit]) -> Vec<(String, f32)> {
         .collect()
 }
 
-/// `n` rows with pseudo-random vectors over a small vocabulary, encoded by `m`.
 fn seed(store: &mut LanceDbStore, n: usize) -> Vec<(String, SparseVector)> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -127,12 +121,6 @@ fn a_retry_removes_interrupted_index_builds_without_touching_other_files() {
     assert!(store.sparse_index_ready().unwrap());
 }
 
-/// Sixty of 240 rows have the very same vector, so they tie at the k-th score
-/// for every `k` up to 60: which of them are in the answer is decided by id,
-/// and only an exact rescore can do that (the index stores brackets, not
-/// weights). Whether a given `k` is answered through the index or, because
-/// the candidates exceed a quarter of the table, by the scan, the ranking
-/// must be the scan's.
 #[test]
 fn rows_tied_at_the_kth_score_are_ordered_by_id() {
     let (dir, mut store) = indexed_store();
@@ -172,9 +160,6 @@ fn rows_tied_at_the_kth_score_are_ordered_by_id() {
     );
 }
 
-/// A `k` as large as the table makes nearly every row a candidate; reading
-/// them back by id would cost more than the scan it is meant to replace, and
-/// the answer is the same either way.
 #[test]
 fn a_k_as_large_as_the_table_is_answered_by_the_scan_with_the_same_ranking() {
     let (dir, mut store) = indexed_store();
@@ -223,7 +208,6 @@ fn a_write_after_the_build_is_never_missed() {
     store.flush().expect("flush builds the index");
     assert!(store.sparse_index_ready().expect("state"));
 
-    // A row the index has never seen, with a score no other row can reach.
     store.upsert(&[doc("late", "late.txt")]).expect("upsert");
     store
         .set_sparse("m", &[("late".to_string(), sv(&[(5, 1000.0)]))])
@@ -239,7 +223,6 @@ fn a_write_after_the_build_is_never_missed() {
         "an index of an older version is not ready"
     );
 
-    // The next flush describes the new version again.
     store.flush().expect("flush rebuilds");
     assert!(store.sparse_index_ready().expect("state"));
     let again = store
@@ -338,9 +321,6 @@ fn turning_the_option_off_removes_the_index_and_scans() {
 fn no_index_is_built_while_rows_still_wait_for_their_sparse_vector() {
     let (_dir, mut store) = indexed_store();
     let rows = seed(&mut store, 300);
-    // A sync flushes after the dense writes and again after the sparse phase.
-    // Rows added in between are not encoded yet: indexing now would build a
-    // file the second flush throws away.
     store
         .upsert(&[doc("fresh", "fresh.txt")])
         .expect("upsert a row with no sparse vector");
@@ -374,8 +354,6 @@ fn a_reader_opened_beside_a_writer_never_returns_a_newer_or_older_answer() {
         .expect("write after the reader opened");
     writer.flush().expect("flush");
 
-    // The reader pinned its version at open: the new sidecar does not match,
-    // so it scans the old table rather than mixing versions.
     let again = ranked(&reader.query_sparse("m", &query, None, 10).expect("reader"));
     assert_eq!(again, pinned);
     let fresh =
@@ -445,7 +423,6 @@ fn bm25_inverted_index_coexists_with_sparse_and_matches_scan_bit_for_bit() {
     assert!(state.sparse_indexed);
     assert!(state.bm25_indexed);
 
-    // Compare indexed BM25 results against a scan-only handle bit for bit.
     let scan_store = LanceDbStore::open_with_indexing(
         dir.path(),
         4,
@@ -482,7 +459,6 @@ fn bm25_inverted_index_coexists_with_sparse_and_matches_scan_bit_for_bit() {
         );
     }
 
-    // Corrupting bm25-index.inv falls back seamlessly to scan, and optimize repairs it.
     std::fs::write(dir.path().join("bm25-index.inv"), b"corrupt!").expect("corrupt sidecar");
     assert!(!store.bm25_index_ready().expect("corrupt not ready"));
     let fallback = store

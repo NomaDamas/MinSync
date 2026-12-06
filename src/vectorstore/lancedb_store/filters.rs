@@ -1,6 +1,3 @@
-//! Translation of [`Filter`] trees into LanceDB SQL predicates, including
-//! field whitelisting and literal escaping.
-
 use crate::error::{MinSyncError, Result};
 use crate::vectorstore::Filter;
 
@@ -100,7 +97,6 @@ pub(super) fn missing_sparse_filter(model: &str) -> String {
     )
 }
 
-/// Rows whose sparse vector came from `model`.
 pub(super) fn has_sparse_filter(model: &str) -> String {
     format!("sparse_model = '{}'", escape_sql_literal(model))
 }

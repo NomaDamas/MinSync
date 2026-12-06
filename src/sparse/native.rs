@@ -1,9 +1,3 @@
-//! The `native:` sparse encoder. The model (ModernBERT masked LM with SPLADE
-//! pooling), its tokenizer, batching and the per-batch deadline are
-//! [`inl_sparse::SparseEncoder`] from `im-not-llm`; this module only maps
-//! `[sparse]` settings onto its options and its answers onto
-//! [`SparseEncoder`].
-
 use super::{SparseEncoder, SparseVector};
 use crate::config::{SparseConfig, DEFAULT_SPARSE_MAX_LENGTH};
 use crate::embedder::native::{model_cache_dir, parse_native_model_id, resolve_backend, Backend};
@@ -13,7 +7,6 @@ use inl_core::EngineInfo;
 use inl_sparse::{SparseEngine, SparseOptions};
 use std::sync::Arc;
 
-/// The engine options `settings` describes.
 pub fn sparse_options(settings: &SparseConfig) -> Result<SparseOptions> {
     let defaults = SparseOptions::default();
     Ok(SparseOptions {
@@ -33,7 +26,6 @@ pub fn sparse_options(settings: &SparseConfig) -> Result<SparseOptions> {
     })
 }
 
-/// The ONNX Runtime sparse engine options `settings` describes.
 #[cfg(feature = "ort")]
 pub fn ort_sparse_options(settings: &SparseConfig) -> Result<inl_ort::OrtSparseOptions> {
     let defaults = inl_ort::OrtSparseOptions::default();
@@ -141,14 +133,10 @@ impl NativeSparseEncoder {
         })
     }
 
-    /// The sparse space this encoder produces (`dimension` is the number of
-    /// terms). Loads the model if it is not resident.
     pub async fn identity(&self) -> Result<EngineInfo> {
         Ok(self.engine.load().await?)
     }
 
-    /// The engine, for a server that drives it directly. It encodes exactly
-    /// the text it is given: the server applies the prefixes.
     pub fn into_engine(self) -> Arc<dyn SparseEngine> {
         self.engine
     }
@@ -176,8 +164,6 @@ impl SparseEncoder for NativeSparseEncoder {
     }
 
     async fn count_truncated(&self, texts: &[String]) -> Result<usize> {
-        // A chunk can only reach the limit if its UTF-8 byte length does; skip
-        // tokenizing the clearly short ones.
         let candidates: Vec<String> = texts
             .iter()
             .filter(|text| text.len() >= self.max_length)
@@ -299,9 +285,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The tiny checkpoint through the adapter, as `minsync sync` drives it:
-    /// the identity is the bare model id and the vectors satisfy the
-    /// SparseVector invariants the store relies on.
     #[tokio::test]
     async fn the_adapter_encodes_through_the_engine() {
         let encoder = NativeSparseEncoder::from_config(&tiny_settings()).unwrap();
@@ -321,7 +304,6 @@ pub(crate) mod tests {
         assert_eq!(encoder.count_truncated(&texts).await.unwrap(), 0);
     }
 
-    /// A load failure is an embedding error (exit 5), not a panic or config.
     #[tokio::test]
     async fn a_missing_checkpoint_is_an_embedding_error() {
         let empty = tempfile::tempdir().unwrap();

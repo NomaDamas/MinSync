@@ -5,9 +5,6 @@ use std::collections::HashMap;
 pub struct Chunk {
     pub text: String,
     pub chunk_type: String,
-    /// Source path and Markdown heading trail the chunk starts under
-    /// (`docs/guide.md > Install`), also the first line of `text`, when
-    /// `chunker.options.heading_context` is on; empty otherwise.
     pub heading_path: String,
 }
 
@@ -20,8 +17,6 @@ pub struct SyncResult {
     pub chunks_truncated: usize,
     pub dry_run: bool,
     pub already_up_to_date: bool,
-    /// True when this run performed the initial full sync because no
-    /// cursor.json existed (machine-readable readiness state).
     pub initial_sync: bool,
     pub files_processed_paths: Vec<String>,
     pub files_added: usize,
@@ -30,58 +25,34 @@ pub struct SyncResult {
     pub elapsed_seconds: f64,
     pub embedding_api_calls: usize,
     pub embedded_texts: usize,
-    /// New chunks whose vector was reused from an identical chunk (same
-    /// content hash) instead of being embedded again.
     #[serde(default)]
     pub embeddings_reused: usize,
-    /// Chunks that got a sparse (SPLADE) vector from the encoder this run.
     #[serde(default)]
     pub sparse_encoded: usize,
-    /// Chunks whose sparse vector was copied from an identical chunk (same
-    /// content hash, same model) instead of being encoded again.
     #[serde(default)]
     pub sparse_reused: usize,
-    /// Chunks whose dense vector `sync --reembed` rebuilt with the
-    /// configured embedder in this run.
     #[serde(default)]
     pub reembedded: usize,
-    /// `sync --reembed --dry-run`: chunks a rebuild would still re-embed
-    /// (zero when the index already matches the configured embedder; the
-    /// rows an interrupted rebuild already moved are not counted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_reembed: Option<usize>,
-    /// `sync --reembed --dry-run` (and a real rebuild): the embedder as the
-    /// probe saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<crate::embedder_identity::EmbedderIdentity>,
-    /// `sync --reembed --dry-run`: an earlier rebuild toward this embedder was
-    /// interrupted and would be continued.
     #[serde(default)]
     pub resuming: bool,
     pub estimated_tokens: usize,
     pub files_checked: usize,
     pub freshness_check_only: bool,
     pub query_ready: bool,
-    /// Files skipped because an interrupted earlier run had already
-    /// committed them (crash resume). NOT included in `files_processed`.
     #[serde(default)]
     pub files_resumed: usize,
-    /// Entries the manifest scan could not inspect (unreadable directory,
-    /// I/O error, size guard, ...). Their previously indexed chunks are kept untouched.
     #[serde(default)]
     pub scan_errors: Vec<crate::manifest::ScanError>,
-    /// Files that could not be indexed (size guard, unreadable, unparseable,
-    /// embed or store failure) and were skipped when `[sync] on_file_error = "skip"`.
-    /// They are retried by the next sync.
     #[serde(default)]
     pub files_failed: Vec<FileFailure>,
-    /// True iff `files_failed` is non-empty: the run completed but skipped
-    /// files. The CLI exits with a distinct code for it.
     #[serde(default)]
     pub partial: bool,
 }
 
-/// Pipeline stage that failed for one file.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStage {
@@ -91,7 +62,6 @@ pub enum FileStage {
     Truncate,
     Embed,
     Store,
-    /// The sparse encoder rejected one of the file's chunks.
     Sparse,
 }
 
@@ -109,8 +79,6 @@ impl std::fmt::Display for FileStage {
     }
 }
 
-/// One skipped file: where it failed and why. `error` is the bare error
-/// text; the path is its own field.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileFailure {
     pub path: String,
@@ -149,11 +117,8 @@ pub struct QueryResult {
 pub struct IndexState {
     pub ann_indexed: bool,
     pub unindexed_rows: Option<usize>,
-    /// An on-disk sparse index describes the current table version. Queries
-    /// may still scan for unsupported filters or broad candidate sets.
     #[serde(default)]
     pub sparse_indexed: bool,
-    /// An on-disk BM25 inverted index describes the current table version.
     #[serde(default)]
     pub bm25_indexed: bool,
 }
@@ -181,7 +146,6 @@ pub enum SyncState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckResult {
     pub embedder_ok: bool,
-    /// The sparse encoder answered a probe (true when there is none to probe).
     #[serde(default)]
     pub sparse_ok: bool,
     pub vectorstore_ok: bool,

@@ -1,5 +1,3 @@
-//! Environment health check for `minsync check`.
-
 use crate::embedder::Embedder;
 use crate::error::{MinSyncError, Result};
 use crate::sparse::SparseEncoder;
@@ -7,12 +5,6 @@ use crate::types::CheckResult;
 use crate::vectorstore::VectorStore;
 use std::path::Path;
 
-/// Probe the dense embedder and the sparse encoder, and read the store.
-///
-/// A sparse-only workspace has no dense model to probe; `encoder` is `None`
-/// for callers that do not search sparsely (then there is nothing to probe
-/// and `sparse_ok` is true). A probe that answers with no terms still counts:
-/// the encoder worked, the probe text just has none.
 pub async fn check(
     minsync_dir: &Path,
     embedder: &dyn Embedder,

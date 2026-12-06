@@ -1,12 +1,3 @@
-//! Line-aligned, token-budgeted content-defined chunking (`line-cdc`).
-//!
-//! Cut candidates are line ends only. Whether a line ends a chunk is decided by
-//! a hash of that line's own content, scaled by its share of the target size,
-//! so an edit changes only the chunks that hold edited lines: downstream
-//! boundaries come back at the first unchanged cut. Sizes are counted with
-//! [`tokens_upper`] against what both the dense embedder and the sparse
-//! encoder take whole, so no chunk is truncated by either.
-
 use crate::chunker::heading::{HeadingContext, Measure};
 use crate::chunker::Chunker;
 use crate::config::{Config, DEFAULT_SPARSE_MAX_LENGTH};
@@ -14,32 +5,16 @@ use crate::embedder::context_limit::budget;
 use crate::error::Result;
 use crate::types::Chunk;
 
-/// A run of at least this many non-whitespace ASCII chars (ids, URLs, hex,
-/// base64) counts a whole token per char.
 const LONG_RUN: usize = 16;
 
-/// Upper bound on the tokens of text for the tokenizers MinSync encodes with
-/// (Qwen3, KURE-Sparse) and other byte-level BPE models. In half tokens per
-/// char: ASCII letters and whitespace 1; other ASCII 2 (Qwen3 splits every
-/// digit); every char of a run of [`LONG_RUN`]+ non-whitespace ASCII chars 2;
-/// Hangul syllables `hangul`; any other char 2 per UTF-8 byte, the most a
-/// byte-level tokenizer can spend on it. Unlike
-/// [`crate::embedder::context_limit::estimate_tokens_upper`] it stays an upper
-/// bound on digit-heavy tables, ids, URLs, base64 and unusual Unicode.
 #[derive(Debug, Clone, Copy)]
 struct Tokens {
     hangul: usize,
 }
 
-/// Hangul at 1.5 tokens: on real AutoRAG mirrors no 1843-token window of
-/// consecutive lines exceeded 1707 Qwen3 or KURE tokens.
 const LOCAL: Tokens = Tokens { hangul: 3 };
-/// Hangul at 2 tokens, as the context guard of a remote (`openai:`, `tei:`)
-/// embedder counts it: every other weight is already at least the guard's,
-/// so the guard never cuts a chunk.
 const REMOTE: Tokens = Tokens { hangul: 4 };
 
-/// [`Tokens`] count for the local tokenizers.
 pub(crate) fn tokens_upper(text: &str) -> usize {
     LOCAL.count(text)
 }
@@ -66,7 +41,6 @@ impl Tokens {
         (halves + run_weight(run, run_halves)).div_ceil(2)
     }
 
-    /// Half tokens of a char that is not part of an ASCII run.
     fn char_halves(self, ch: char) -> usize {
         match ch {
             _ if ch.is_ascii() => 1,
@@ -75,9 +49,6 @@ impl Tokens {
         }
     }
 
-    /// Byte length of the longest prefix of `text` within `limit` tokens. A
-    /// run still open at the prefix end is counted at its final weight once it
-    /// is long, so the result never undercounts the piece it becomes.
     fn fitting_prefix(self, text: &str, limit: usize) -> usize {
         let limit = limit.saturating_mul(2);
         let mut halves = 0;
@@ -102,7 +73,6 @@ impl Tokens {
     }
 }
 
-/// Half tokens of a non-whitespace ASCII char outside a long run.
 fn ascii_halves(ch: char) -> usize {
     if ch.is_ascii_alphabetic() {
         1
@@ -127,14 +97,10 @@ pub struct LineCdcChunker {
 }
 
 impl LineCdcChunker {
-    /// A chunker whose chunks never exceed `budget` [`tokens_upper`] tokens.
     pub fn new(budget: usize) -> Self {
         Self::with_context(budget, LOCAL, HeadingContext::off(tokens_upper))
     }
 
-    /// Budget: `max_chunk_size` (in tokens), capped by 90% of the dense
-    /// embedder's and of the sparse encoder's `max_length` less their passage
-    /// prefix, less the heading context's room.
     pub fn from_config(config: &Config) -> Self {
         let id = config.embedder.id.as_str();
         let remote =
@@ -172,7 +138,6 @@ impl LineCdcChunker {
         }
     }
 
-    /// Largest chunk body, in tokens of the bound it counts with.
     pub fn budget(&self) -> usize {
         self.budget
     }
@@ -207,7 +172,6 @@ impl Chunker for LineCdcChunker {
             };
             if role == Role::Header {
                 table = Table::Header(group.start);
-                // Keep the header, its separator and the first row together.
                 let first_rows: usize = groups[index..groups.len().min(index + 3)]
                     .iter()
                     .map(|group| count(&text[group.start..group.end]))
@@ -248,8 +212,6 @@ impl Chunker for LineCdcChunker {
     }
 }
 
-/// A content line and the blank lines after it: blank lines never start a
-/// chunk, they stay with the paragraph they close.
 struct Group {
     start: usize,
     line_end: usize,
@@ -285,19 +247,13 @@ enum Role {
     Row,
 }
 
-/// Markdown pipe table being read.
 #[derive(Clone, Copy)]
 enum Table<'a> {
     None,
-    /// Its header line starts at this offset; the separator comes next.
     Header(usize),
-    /// Data rows: this header and separator start every chunk holding them.
     Rows(&'a str, usize),
 }
 
-/// Cut probability multiplier, in quarters: x4 where a paragraph, sentence or
-/// section ends; /4 after a heading (keep it with its text) and where prose
-/// wraps mid-sentence onto the next line.
 fn weight(line: &str, tail_blank: bool, next: Option<&str>) -> u64 {
     const STRONG: u64 = 16;
     const NEUTRAL: u64 = 4;
@@ -337,8 +293,6 @@ fn ends_sentence(trimmed: &str) -> bool {
         .is_some_and(is_sentence_end)
 }
 
-/// Punctuation that ends a sentence or a clause, and the syllables Korean
-/// sentences end on (`...합니다`, `...해요`, `...함`).
 fn is_sentence_end(ch: char) -> bool {
     matches!(
         ch,
@@ -360,7 +314,6 @@ fn is_sentence_end(ch: char) -> bool {
     )
 }
 
-/// A prose line that stops mid-sentence and continues on the next line.
 fn wraps(trimmed: &str, next: Option<&str>) -> bool {
     !trimmed.contains('|')
         && trimmed
@@ -388,9 +341,6 @@ fn is_table_separator(line: &str) -> bool {
         })
 }
 
-/// 64-bit hash of a line's content, fixed across platforms and releases: the
-/// cut points (and so every doc id) depend on it. FNV-1a, then the splitmix64
-/// finalizer so similar lines (consecutive row numbers) spread evenly.
 fn line_hash(line: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in line.trim_end().bytes() {
@@ -404,7 +354,6 @@ fn line_hash(line: &str) -> u64 {
     hash ^ (hash >> 31)
 }
 
-/// Accumulates chunk bodies with their start offsets.
 struct Builder {
     budget: usize,
     tokens: Tokens,
@@ -438,16 +387,12 @@ impl Builder {
         self.size = 0;
     }
 
-    /// Cut now unless `tokens` more fit.
     fn make_room(&mut self, tokens: usize) {
         if self.size + tokens > self.budget {
             self.emit();
         }
     }
 
-    /// Append one group of `tokens` tokens, cut into pieces if it alone is over
-    /// the budget. A table row that opens a chunk gets its table's `header`
-    /// (text and tokens) first.
     fn push_group(
         &mut self,
         text: &str,
@@ -481,10 +426,6 @@ impl Builder {
         }
     }
 
-    /// Content-defined cut after `line`: probability `tokens / target` times
-    /// `weight` quarters, drawn from the line's hash, once the chunk holds
-    /// `min` tokens. The target drops from `avg` to `avg / 4` past `avg`, so
-    /// sizes gather around `avg` and the forced cut at the budget stays rare.
     fn maybe_cut(&mut self, line: &str, tokens: usize, weight: u64) {
         if self.size < self.min {
             return;
@@ -495,7 +436,6 @@ impl Builder {
             self.avg / 4
         }
         .max(1);
-        // u < p with u = hash / 2^53 and p = tokens * weight / (4 * target).
         let draw = u128::from(line_hash(line) >> 11) * (4 * target as u128);
         if draw < (tokens as u128 * u128::from(weight)) << 53 {
             self.emit();
@@ -508,8 +448,6 @@ impl Builder {
     }
 }
 
-/// `text` in pieces of at most `limit` tokens, cut after the last sentence end,
-/// else after the last whitespace, else at a char, within each piece's room.
 fn split_long(text: &str, limit: usize, tokens: Tokens) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut rest = text;
@@ -532,8 +470,6 @@ fn split_long(text: &str, limit: usize, tokens: Tokens) -> Vec<&str> {
     }
 }
 
-/// End of the last sentence in the back half of `window`, else of its last
-/// whitespace, so a split piece ends at a natural break.
 fn preferred_cut(window: &str) -> Option<usize> {
     let floor = window.len() / 2;
     let mut whitespace = None;
@@ -574,7 +510,6 @@ mod tests {
             .collect()
     }
 
-    /// Chunks of `after` whose exact text is not a chunk of `before`.
     fn changed(before: &[String], after: &[String]) -> usize {
         let mut old: HashMap<&str, usize> = HashMap::new();
         for chunk in before {
@@ -592,7 +527,6 @@ mod tests {
             .count()
     }
 
-    /// One self-describing line per spreadsheet row, as AutoRAG renders sheets.
     fn record_rows(rows: std::ops::Range<usize>) -> String {
         rows.map(|row| {
             format!(
@@ -611,8 +545,6 @@ mod tests {
         table
     }
 
-    /// PDF-like prose: sentences wrapped at about 60 chars, often mid-sentence,
-    /// with a blank line between paragraphs.
     fn wrapped_prose(paragraphs: usize) -> String {
         let mut text = String::new();
         for paragraph in 0..paragraphs {
@@ -781,8 +713,6 @@ mod tests {
 
     #[test]
     fn cut_points_are_fixed_across_releases() {
-        // The cut points decide every doc id: a change here re-embeds every
-        // workspace, so it must be deliberate (and come with a new schema id).
         let document = format!("{}{}", record_rows(0..3_000), wrapped_prose(60));
         let lengths: Vec<usize> = chunks(&document).iter().map(String::len).collect();
 
@@ -804,32 +734,25 @@ mod tests {
 
     #[test]
     fn the_budget_is_what_both_encoders_take_whole() {
-        // Native Qwen3 (2048) and the KURE sparse encoder (2048): 90% of 2048,
-        // less the 3 tokens of the sparse passage prefix `[D] `.
         assert_eq!(LineCdcChunker::from_config(&config(|_| {})).budget(), 1840);
-        // `max_chunk_size` (tokens here) caps it further.
         let small = config(|config| config.chunker.options.max_chunk_size = 500);
         assert_eq!(LineCdcChunker::from_config(&small).budget(), 500);
-        // A long-context remote model and sparse encoder: `max_chunk_size` binds.
         let remote = config(|config| {
             config.embedder.id = "openai:text-embedding-3-small".to_string();
             config.sparse.max_length = Some(8192);
         });
         assert_eq!(LineCdcChunker::from_config(&remote).budget(), 4096);
-        // Sparse-only workspace: only the sparse encoder counts.
         let sparse_only = config(|config| {
             config.embedder.id = "none".to_string();
             config.sparse.max_length = Some(1024);
         });
         assert_eq!(LineCdcChunker::from_config(&sparse_only).budget(), 921 - 3);
-        // A remote embedder's passage prefix counts too.
         let prefixed = config(|config| {
             config.embedder.id = "tei:intfloat/multilingual-e5-small".to_string();
             config.embedder.max_length = Some(512);
             config.embedder.passage_prefix = Some("passage: ".to_string());
         });
         assert_eq!(LineCdcChunker::from_config(&prefixed).budget(), 460 - 5);
-        // The heading context's room comes out of the budget.
         let heading = config(|config| config.chunker.options.heading_context = true);
         assert_eq!(
             LineCdcChunker::from_config(&heading).budget(),
@@ -845,17 +768,11 @@ mod tests {
 
     #[test]
     fn the_token_bound_counts_digits_punctuation_long_runs_and_unusual_chars_in_full() {
-        // Letters and spaces in words: half a token each.
         assert_eq!(tokens_upper("budget is ok"), 6);
-        // Digits and punctuation: a token each (Qwen3 splits every digit).
         assert_eq!(tokens_upper("742,000"), 7);
-        // A run of 16+ non-space ASCII chars (ids, URLs, base64): a token each.
         assert_eq!(tokens_upper("abcdefghijklmnop"), 16);
         assert_eq!(tokens_upper("abcdefghijklmno"), 8);
-        // Hangul syllables: one and a half tokens each.
         assert_eq!(tokens_upper("예산"), 3);
-        // Anything else: a token per UTF-8 byte, the byte-level worst case
-        // (U+034F and U+2007 fill e-mail preheaders).
         assert_eq!(tokens_upper("\u{034F}\u{2007}"), 5);
     }
 }

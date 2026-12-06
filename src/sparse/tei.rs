@@ -1,7 +1,3 @@
-//! Remote sparse encoder over Text Embeddings Inference's `POST /embed_sparse`
-//! (also what `minsync serve --sparse` answers). The request/response shapes
-//! are TEI's: `{"inputs": [..], "truncate"?}` -> `[[{"index", "value"}, ..], ..]`.
-
 use super::{SparseEncoder, SparseVector};
 use crate::embedder::context_limit::InputLimit;
 use crate::embedder::openai::{build_client, DEFAULT_REQUEST_TIMEOUT};
@@ -19,8 +15,6 @@ pub struct TeiSparseEncoder {
     model: String,
     base_url: String,
     batch_size: usize,
-    /// Per-request input limit; only ever shrinks, when the server answers
-    /// 413/504/timeouts for a larger batch.
     batch_limit: AtomicUsize,
     retry: RetryPolicy,
     query_prefix: Option<String>,
@@ -83,8 +77,6 @@ impl TeiSparseEncoder {
         self
     }
 
-    /// Cut inputs below `max_length` tokens (`None` keeps the model table's
-    /// default, or 8192 for an unknown model).
     pub fn with_max_length(mut self, max_length: Option<usize>) -> Self {
         self.limit = InputLimit::for_model(&self.model, max_length);
         self
@@ -106,8 +98,6 @@ impl TeiSparseEncoder {
         let response = self
             .client
             .post(format!("{}/embed_sparse", self.base_url))
-            // The text is already cut below the context; ask the server to
-            // truncate too so a prefix or tokenizer difference never fails a chunk.
             .json(&SparseRequest {
                 inputs,
                 truncate: Some(true),
@@ -129,8 +119,6 @@ impl TeiSparseEncoder {
                 rows.len()
             )));
         }
-        // TEI lists only non-zero terms. Normalize order and drop zeros so the
-        // vector invariant holds whatever the server sent.
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -214,8 +202,6 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
-    /// Echoes a one-term vector per input: `{index: len, value: 1.5}`, plus a
-    /// second, out-of-order, zero-weight entry the client must normalize away.
     struct Echo;
 
     impl Respond for Echo {
@@ -256,7 +242,6 @@ mod tests {
 
         let vectors = encoder.encode(&["ab".to_string()]).await.unwrap();
 
-        // "[D] ab" is 6 bytes -> terms 6 and 16, ascending; the zero entry is gone.
         assert_eq!(vectors[0].indices(), &[6, 16]);
         assert_eq!(vectors[0].values(), &[1.5, 2.0]);
         let body: Value =

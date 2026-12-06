@@ -1,11 +1,3 @@
-//! `native:` sparse encoder that uses a running `minsync serve --sparse` for
-//! the same model instance when there is one, and the in-process engine
-//! otherwise. Same rules as [`crate::embedder::served::ServedEmbedder`]: the
-//! server is looked up once per process, prefixes are applied here, inputs go
-//! out with `truncate: true`, and a server that disappears is dropped for the
-//! rest of the run (the in-process engine takes over); any other error is
-//! reported.
-
 use super::{SparseEncoder, SparseVector};
 use crate::embedder::served::server_disabled;
 use crate::error::{MinSyncError, Result};
@@ -24,9 +16,6 @@ pub struct ServedSparseEncoder {
     passage_prefix: Option<String>,
     batch_size: usize,
     timeout: Duration,
-    /// The model this client serves, for `(kind, model)` adoption of a server
-    /// another launcher (`inl serve --sparse`, another `minsync serve
-    /// --sparse`) started.
     model: String,
     max_length: usize,
     device: Option<String>,
@@ -43,7 +32,6 @@ struct Remote {
 }
 
 enum RemoteError {
-    /// The server is not there any more; encode in-process instead.
     Gone(String),
     Failed(MinSyncError),
 }
@@ -82,8 +70,6 @@ impl ServedSparseEncoder {
         }
     }
 
-    /// Identify the model this client serves, for `(kind, model)` adoption of
-    /// a server some other launcher started.
     pub fn with_target(
         mut self,
         model: String,
@@ -98,13 +84,11 @@ impl ServedSparseEncoder {
         self
     }
 
-    /// Override the discovery root (tests use a private one).
     pub fn with_serve_root(mut self, serve_root: PathBuf) -> Self {
         self.serve_root = serve_root;
         self
     }
 
-    /// The in-process engine for `settings`, preferring a running server.
     pub fn from_config(settings: &crate::config::SparseConfig) -> Result<Self> {
         let local = super::native::NativeSparseEncoder::from_config(settings)?;
         let instance = crate::serve::sparse_instance_key(settings)?;
@@ -139,9 +123,6 @@ impl ServedSparseEncoder {
             .get_or_init(|| async {
                 let health = match crate::serve::probe(&self.state_dir, &self.instance).await {
                     Some(health) => health,
-                    // This workspace's own instance is not running; a server
-                    // another launcher started for the same `(kind, model)`
-                    // may be, and its vectors are the same.
                     None => self.adopted_health().await?,
                 };
                 if health.kind != "sparse" {
@@ -159,8 +140,6 @@ impl ServedSparseEncoder {
             .as_ref()
     }
 
-    /// Health of a running sparse server some other launcher started for this
-    /// model, when one would produce the same vectors.
     async fn adopted_health(&self) -> Option<crate::serve::Health> {
         if self.model.is_empty() {
             return None;
@@ -177,8 +156,6 @@ impl ServedSparseEncoder {
         .map(|found| found.health)
     }
 
-    /// Encode `inputs` (already prefixed) through the server, or `None` when
-    /// there is no usable server.
     async fn encode_remote(&self, inputs: Vec<String>) -> Option<Result<Vec<SparseVector>>> {
         let remote = self.remote().await?;
         let mut vectors = Vec::with_capacity(inputs.len());
@@ -304,9 +281,6 @@ impl SparseEncoder for ServedSparseEncoder {
     }
 }
 
-/// Construct a [`SparseEncoder`] from the sparse id in `settings`:
-/// `native:` (in-process, or a running `serve --sparse`) or `tei:` (remote).
-/// Returns `Ok(None)` when `settings.id == "none"` (SPLADE disabled).
 pub fn create_optional_sparse_encoder(
     settings: &crate::config::SparseConfig,
 ) -> Result<Option<Box<dyn SparseEncoder>>> {
@@ -316,8 +290,6 @@ pub fn create_optional_sparse_encoder(
     create_sparse_encoder(settings).map(Some)
 }
 
-/// Construct a [`SparseEncoder`] from the sparse id in `settings`:
-/// `native:` (in-process, or a running `serve --sparse`) or `tei:` (remote).
 pub fn create_sparse_encoder(
     settings: &crate::config::SparseConfig,
 ) -> Result<Box<dyn SparseEncoder>> {
@@ -366,7 +338,6 @@ mod tests {
         SparseVector::new(vec![term], vec![weight]).unwrap()
     }
 
-    /// Stands in for the in-process engine: `{999: len}` per text.
     #[derive(Clone, Default)]
     struct Local {
         calls: Arc<AtomicUsize>,
@@ -396,7 +367,6 @@ mod tests {
         }
     }
 
-    /// TEI `/embed_sparse`: `{1: len}` per input.
     struct Tei;
 
     impl Respond for Tei {
@@ -480,7 +450,6 @@ mod tests {
 
         let texts: Vec<String> = ["a", "bb", "ccc", "dddd"].map(String::from).to_vec();
         let vectors = encoder.encode(&texts).await.unwrap();
-        // "P: a" is 4 bytes.
         let weights: Vec<f32> = vectors.iter().map(|v| v.values()[0]).collect();
         assert_eq!(weights, vec![4.0, 5.0, 6.0, 7.0]);
         assert_eq!(encoder.encode_query("q").await.unwrap().values()[0], 4.0);
@@ -521,9 +490,6 @@ mod tests {
         assert_eq!(local.calls.load(Ordering::SeqCst), 3);
     }
 
-    /// A sparse server another launcher started (a foreign instance key) is
-    /// used: the workspace's own instance is not running, but the same model
-    /// is.
     #[tokio::test]
     async fn a_foreign_launchers_sparse_server_is_adopted_by_kind_and_model() {
         let root = tempfile::tempdir().unwrap();
@@ -586,7 +552,6 @@ mod tests {
         );
         assert_eq!(local.calls.load(Ordering::SeqCst), 2);
 
-        // Connection refused (idle exit between probe and request).
         let (server, dir) = serving(INSTANCE, "sparse", 512).await;
         let local = Local::default();
         let encoder = served(&local, dir.path());

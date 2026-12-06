@@ -1,39 +1,3 @@
-//! A compressed on-disk BM25 inverted index that reuses the block bit-packing
-//! and positioned-read architecture of [`crate::sparse::inverted`].
-//!
-//! Unlike the SPLADE inverted index (which stores 8-bit quantized dot-product
-//! bounds and rescores exact vectors from LanceDB), BM25 term frequencies are
-//! exact integers (`tf >= 1`) and document lengths are exact `u32` values. By
-//! storing exact gap-packed doc slots and bit-packed `(tf - 1)` values in
-//! 128-posting blocks alongside a compact doc-length table and sorted term
-//! dictionary, a BM25 query answers exact Okapi BM25 scores directly from the
-//! sidecar file — zero full-table scans, zero extra LanceDB reads except
-//! fetching the winning top-`k` rows' metadata!
-//!
-//! # File layout (little endian), written once and never modified
-//!
-//! ```text
-//! postings      per term, contiguous; per block of 128 postings:
-//!                 gap_width u8, tf_width u8,
-//!                 128 slot gaps bit-packed at `gap_width` bits,
-//!                 128 `(tf - 1)` values bit-packed at `tf_width` bits
-//! meta          JSON: { language, source_id }
-//! term offsets  (terms + 1) x u64 into term blob
-//! term blob     UTF-8 term strings, strictly sorted lexicographically
-//! directory     (terms + 1) x { offset u64 into postings, df u32, _pad u32 }
-//! doc lengths   rows x u32 (token count per slot)
-//! id offsets    (rows + 1) x u64 into id blob
-//! id blob       row ids, in ascending order
-//! trailer       (112 B) magic, format, table version + timestamp, counts,
-//!               total_doc_len, section lengths, total file length
-//! ```
-//!
-//! Terms are lexicographically sorted so a query binary-searches the term
-//! offsets/blob with positioned reads (or caches only the small offsets array)
-//! and reads ONLY the posting lists of the query terms. Opening a 100 MB index
-//! costs a single trailer + meta read; answering a 5-term query does ~5
-//! positioned reads.
-
 use crate::bm25::{bm25_tf_component, idf, term_frequencies, DEFAULT_B, DEFAULT_K1};
 use crate::error::{MinSyncError, Result};
 use crate::sparse::TopK;
@@ -53,17 +17,11 @@ fn corrupt(what: impl std::fmt::Display) -> MinSyncError {
     MinSyncError::VectorStore(format!("bm25 inverted index: {what}"))
 }
 
-/// What a BM25 index was built from. A reader compares it with the table and
-/// configured language before answering from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bm25IndexMeta {
-    /// BM25 tokenizer language preset (`multilingual`, `ko`, `ja`, `zh`, `ar`, `simple`).
     pub language: String,
-    /// The one `source_id` every indexed row carries.
     pub source_id: String,
-    /// Version of the LanceDB table the rows were read from.
     pub table_version: u64,
-    /// Creation time of that version, in nanoseconds.
     pub table_timestamp_nanos: u128,
 }
 
@@ -73,7 +31,6 @@ struct StoredMeta {
     source_id: String,
 }
 
-/// What a finished build wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bm25IndexStats {
     pub rows: usize,
@@ -82,8 +39,6 @@ pub struct Bm25IndexStats {
     pub bytes: u64,
 }
 
-/// Append the low `width` bits of every value, least significant first, in
-/// `ceil(len * width / 8)` bytes. Reused directly from `sparse::inverted`.
 fn pack(values: &[u32], width: u32, out: &mut Vec<u8>) {
     if width == 0 {
         return;
@@ -107,7 +62,6 @@ fn pack(values: &[u32], width: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// Inverse of [`pack`].
 fn unpack(bytes: &[u8], width: u32, out: &mut [u32]) {
     if width == 0 {
         out.fill(0);
@@ -131,21 +85,13 @@ fn bit_width(max_val: u32) -> u32 {
     32 - max_val.leading_zeros()
 }
 
-/// Builds a compressed BM25 inverted index atomically from tokenized rows.
-///
-/// The caller feeds every row once via [`Bm25IndexBuilder::add_row`], then
-/// calls [`Bm25IndexBuilder::finish`]. Rows with zero tokens are still
-/// recorded in the corpus document count (`rows`) with `doc_len = 0` so
-/// `N` and `avgdl` match the full-table scan identically.
 pub struct Bm25IndexBuilder {
     final_path: PathBuf,
     language: String,
     table_version: u64,
     table_timestamp_nanos: u128,
     source_id: Option<String>,
-    /// Per-document `(id, doc_len)` in arrival order.
     docs: Vec<(String, u32)>,
-    /// Term -> list of `(arrival_doc_idx, tf)`.
     postings_by_term: HashMap<String, Vec<(u32, u32)>>,
 }
 
@@ -170,7 +116,6 @@ impl Bm25IndexBuilder {
         })
     }
 
-    /// Add one tokenized document to the builder.
     pub fn add_row(&mut self, id: &str, source_id: &str, tokens: &[String]) -> Result<()> {
         match &self.source_id {
             None => self.source_id = Some(source_id.to_string()),
@@ -196,14 +141,12 @@ impl Bm25IndexBuilder {
         Ok(())
     }
 
-    /// Write the index atomically to disk. Returns `None` if no rows were added.
     pub fn finish(mut self) -> Result<Option<Bm25IndexStats>> {
         let rows = self.docs.len();
         if rows == 0 {
             return Ok(None);
         }
 
-        // Assign slots in ascending `id` order (matching `sparse::inverted` tie-break order).
         let mut order: Vec<u32> = (0..rows as u32).collect();
         order.sort_unstable_by(|&a, &b| self.docs[a as usize].0.cmp(&self.docs[b as usize].0));
         if let Some(pair) = order
@@ -229,7 +172,6 @@ impl Bm25IndexBuilder {
         }
         drop(self.docs);
 
-        // Sort vocabulary lexicographically for binary search at query time.
         let mut vocab: Vec<(String, Vec<(u32, u32)>)> = self.postings_by_term.into_iter().collect();
         vocab.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
@@ -242,7 +184,6 @@ impl Bm25IndexBuilder {
             .tempfile_in(dir)?;
         let mut out = BufWriter::with_capacity(1 << 20, temp);
 
-        // 1. Write compressed postings blocks and build directory.
         let mut written: u64 = 0;
         let mut postings_total: u64 = 0;
         let mut directory: Vec<(u64, u32)> = Vec::with_capacity(vocab.len());
@@ -251,7 +192,6 @@ impl Bm25IndexBuilder {
         let mut tfs = [0u32; BLOCK];
 
         for (_, list) in &mut vocab {
-            // Remap arrival doc indices to sorted slots, then sort by slot.
             for (doc_idx, _) in list.iter_mut() {
                 *doc_idx = arrival_to_slot[*doc_idx as usize];
             }
@@ -290,7 +230,6 @@ impl Bm25IndexBuilder {
         written += chunk.len() as u64;
         let postings_len = written;
 
-        // 2. Meta JSON.
         let meta = serde_json::to_vec(&StoredMeta {
             language: self.language,
             source_id: self.source_id.unwrap_or_default(),
@@ -298,7 +237,6 @@ impl Bm25IndexBuilder {
         .map_err(corrupt)?;
         out.write_all(&meta)?;
 
-        // 3. Term offsets + term blob.
         let mut term_blob_len: u64 = 0;
         out.write_all(&term_blob_len.to_le_bytes())?;
         for (term, _) in &vocab {
@@ -309,7 +247,6 @@ impl Bm25IndexBuilder {
             out.write_all(term.as_bytes())?;
         }
 
-        // 4. Directory: (terms + 1) entries of 16 bytes each: offset u64, df u32, pad u32.
         for &(offset, df) in &directory {
             out.write_all(&offset.to_le_bytes())?;
             out.write_all(&df.to_le_bytes())?;
@@ -319,12 +256,10 @@ impl Bm25IndexBuilder {
         out.write_all(&0u32.to_le_bytes())?;
         out.write_all(&0u32.to_le_bytes())?;
 
-        // 5. Doc lengths: rows x u32.
         for &dl in &doc_lengths {
             out.write_all(&dl.to_le_bytes())?;
         }
 
-        // 6. ID offsets + ID blob.
         let mut id_blob_len: u64 = 0;
         out.write_all(&id_blob_len.to_le_bytes())?;
         for id in &slot_ids {
@@ -335,7 +270,6 @@ impl Bm25IndexBuilder {
             out.write_all(id.as_bytes())?;
         }
 
-        // 7. Footer (112 bytes).
         let terms = vocab.len() as u64;
         let total = postings_len
             + meta.len() as u64
@@ -348,20 +282,20 @@ impl Bm25IndexBuilder {
             + FOOTER_LEN as u64;
 
         let mut footer = Vec::with_capacity(FOOTER_LEN);
-        footer.extend_from_slice(MAGIC); // 0..8
-        footer.extend_from_slice(&FORMAT.to_le_bytes()); // 8..12
-        footer.extend_from_slice(&0u32.to_le_bytes()); // 12..16 (reserved)
-        footer.extend_from_slice(&self.table_version.to_le_bytes()); // 16..24
-        footer.extend_from_slice(&self.table_timestamp_nanos.to_le_bytes()); // 24..40
-        footer.extend_from_slice(&(rows as u64).to_le_bytes()); // 40..48
-        footer.extend_from_slice(&terms.to_le_bytes()); // 48..56
-        footer.extend_from_slice(&postings_total.to_le_bytes()); // 56..64
-        footer.extend_from_slice(&total_doc_len.to_le_bytes()); // 64..72
-        footer.extend_from_slice(&postings_len.to_le_bytes()); // 72..80
-        footer.extend_from_slice(&(meta.len() as u64).to_le_bytes()); // 80..88
-        footer.extend_from_slice(&term_blob_len.to_le_bytes()); // 88..96
-        footer.extend_from_slice(&id_blob_len.to_le_bytes()); // 96..104
-        footer.extend_from_slice(&total.to_le_bytes()); // 104..112
+        footer.extend_from_slice(MAGIC);
+        footer.extend_from_slice(&FORMAT.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        footer.extend_from_slice(&self.table_version.to_le_bytes());
+        footer.extend_from_slice(&self.table_timestamp_nanos.to_le_bytes());
+        footer.extend_from_slice(&(rows as u64).to_le_bytes());
+        footer.extend_from_slice(&terms.to_le_bytes());
+        footer.extend_from_slice(&postings_total.to_le_bytes());
+        footer.extend_from_slice(&total_doc_len.to_le_bytes());
+        footer.extend_from_slice(&postings_len.to_le_bytes());
+        footer.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        footer.extend_from_slice(&term_blob_len.to_le_bytes());
+        footer.extend_from_slice(&id_blob_len.to_le_bytes());
+        footer.extend_from_slice(&total.to_le_bytes());
         debug_assert_eq!(footer.len(), FOOTER_LEN);
         out.write_all(&footer)?;
 
@@ -467,7 +401,6 @@ struct PostingList {
     df: u32,
 }
 
-/// A built BM25 inverted index, opened for exact Okapi BM25 queries.
 pub struct Bm25InvertedFile {
     file: File,
     meta: Bm25IndexMeta,
@@ -486,7 +419,6 @@ pub struct Bm25InvertedFile {
 }
 
 impl Bm25InvertedFile {
-    /// Open and validate a BM25 inverted index file.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
@@ -597,7 +529,6 @@ impl Bm25InvertedFile {
         String::from_utf8(bytes).map_err(|_| corrupt("term is not valid UTF-8"))
     }
 
-    /// Binary search the sorted on-disk term dictionary for `needle`.
     fn lookup_term(&self, needle: &str) -> Result<Option<usize>> {
         let mut lo = 0usize;
         let mut hi = self.terms;
@@ -657,9 +588,6 @@ impl Bm25InvertedFile {
         String::from_utf8(bytes).map_err(|_| corrupt("row id is not valid UTF-8"))
     }
 
-    /// Answer exact Okapi BM25 top-`k` for `query_tokens`.
-    /// Returns `(score, doc_id)` sorted by descending score then ascending id,
-    /// matching [`crate::bm25::score_bm25_scan`] identically.
     pub fn search(&self, query_tokens: &[String], k: usize) -> Result<Vec<(f32, String)>> {
         if k == 0 || query_tokens.is_empty() || self.rows == 0 || self.total_doc_len == 0 {
             return Ok(Vec::new());
@@ -678,8 +606,6 @@ impl Bm25InvertedFile {
         let mut scores = vec![0.0f32; self.rows];
         let mut touched: Vec<u32> = Vec::new();
         let mut doc_len_cache: HashMap<u32, u32> = HashMap::new();
-        // When the table is modest, reading doc_lengths in one sequential read
-        // avoids thousands of 4-byte pread syscalls.
         let all_doc_lengths: Option<Vec<u32>> = if self.rows <= 250_000 {
             let mut raw = vec![0u8; self.rows * 4];
             read_exact_at(&self.file, &mut raw, self.doc_lengths_at)?;
@@ -738,8 +664,6 @@ impl Bm25InvertedFile {
             return Ok(Vec::new());
         }
 
-        // Slots are already in ascending id order, so resolving ids only for
-        // the top-k slots gives the exact same tie-breaking as `TopK`.
         touched.sort_unstable_by(|&a, &b| {
             scores[b as usize]
                 .total_cmp(&scores[a as usize])
@@ -826,7 +750,6 @@ mod tests {
 
     #[test]
     fn multi_block_posting_lists_roundtrip_exactly() {
-        // > 256 docs so postings span multiple 128-entry blocks with varying gap & tf widths.
         let dir = tempfile::tempdir().unwrap();
         let mut docs = Vec::new();
         for i in 0..320 {

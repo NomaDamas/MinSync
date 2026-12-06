@@ -1,55 +1,3 @@
-//! A compressed on-disk inverted index over sparse vectors that answers a
-//! query with a small set of *candidate* rows containing the exact top-`k`.
-//!
-//! Scoring a query against every stored vector costs `N x (q + d)` steps. The
-//! inverted index keeps, per term, the rows that hold it and their weights, so
-//! a query reads only the posting lists of its own terms (about 2% of all
-//! postings for a 150-term SPLADE query).
-//!
-//! # Exactness
-//!
-//! The index does not hold the weights, only an 8-bit bracket of each: a list
-//! stores `q = floor(w / scale)` with `scale` fixed per term, so the stored
-//! weight `w` lies in `[q * scale, (q + 1) * scale]`, to the last bit
-//! ([`quantise`] checks both ends exactly). Summing `query weight x
-//! (q + 1) x scale` per row gives an upper bound `U(row)` of the row's score;
-//! `U(row) - S` with `S` the sum of `query weight x scale` over the query's
-//! terms is a lower bound. The k-th largest lower bound is therefore at most
-//! the k-th largest score, and any row whose upper bound falls below it
-//! cannot be in the top `k`. [`InvertedFile::candidates`] returns every other
-//! row, lowering the bar by a margin for the `f32` rounding of the scan's own
-//! sum: `(q + 2) * 2^-21` of the k-th bound, plus `(q + 2) * 2^-148` for
-//! underflowing products, `q` being the number of query terms. The scan's sum
-//! of `m <= q` positive products is off from the exact one by about
-//! `2 * m * 2^-24` relative, so the margin is several times that. Rows tied
-//! with the k-th score are kept, and the caller's exact rescoring picks among
-//! them by id, like [`super::TopK`].
-//! The caller scores the candidates from the exact vectors with the scan's
-//! own loop: the answer is the scan's, ids, order and `f32` bits.
-//!
-//! # File layout (little endian), written once and never modified
-//!
-//! ```text
-//! postings   per term, contiguous; per block of 128 postings:
-//!              width u8, 128 gaps bit-packed at `width` bits, 128 weight bytes
-//! meta       JSON: model and source id
-//! directory  (terms + 1) x { offset u64 into postings, count u32, scale f32 }
-//! id offsets (rows + 1) x u64 into the id blob
-//! id blob    row ids, in ascending order
-//! trailer    (96 B) magic, format, table version + timestamp, counts, lengths
-//! ```
-//!
-//! The directory sits after the postings because their sizes are only known
-//! once they are written. A row's *slot* is its rank in ascending id order,
-//! so "equal scores go to the smaller id" is "equal scores go to the smaller
-//! slot". Slots in a list ascend; a block stores `slot - (previous slot + 1)`.
-//!
-//! A query reads the directory entries and posting lists of its own terms
-//! with positioned reads, so opening a 100 MB index costs a trailer read. The
-//! writer keeps at most `memory_postings` postings in memory: terms are
-//! processed in ranges, one scan of the rows per range, and each range is
-//! appended to the file in term order.
-
 use super::SparseVector;
 use crate::error::{MinSyncError, Result};
 use serde::{Deserialize, Serialize};
@@ -62,27 +10,18 @@ const MAGIC: &[u8; 8] = b"MSINVIDX";
 const FORMAT: u32 = 2;
 const FOOTER_LEN: usize = 96;
 const DIR_ENTRY: usize = 16;
-/// Postings per block: the unit of the bit width, so one large gap costs 128
-/// postings a few bits, not the whole list.
 const BLOCK: usize = 128;
-/// Highest stored weight level (8 bits).
 const LEVELS: u32 = 255;
 
 fn corrupt(what: impl std::fmt::Display) -> MinSyncError {
     MinSyncError::VectorStore(format!("sparse inverted index: {what}"))
 }
 
-/// What an index was built from. A reader compares it with the table it is
-/// about to answer for: any difference means the index may not describe it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexMeta {
-    /// Sparse model whose vectors were indexed.
     pub model: String,
-    /// The one `source_id` every indexed row carries.
     pub source_id: String,
-    /// Version of the table the rows were read from.
     pub table_version: u64,
-    /// Creation time of that version, in nanoseconds.
     pub table_timestamp_nanos: u128,
 }
 
@@ -92,18 +31,14 @@ struct StoredMeta {
     source_id: String,
 }
 
-/// What a finished build wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexStats {
     pub rows: usize,
     pub postings: u64,
     pub bytes: u64,
-    /// Scans of the rows after the counting scan.
     pub passes: usize,
 }
 
-/// Append the low `width` bits of every value, least significant first, in
-/// `ceil(len * width / 8)` bytes. Every value must fit `width` bits.
 fn pack(values: &[u32], width: u32, out: &mut Vec<u8>) {
     if width == 0 {
         return;
@@ -127,7 +62,6 @@ fn pack(values: &[u32], width: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// Inverse of [`pack`]: `out.len()` values from `ceil(len * width / 8)` bytes.
 fn unpack(bytes: &[u8], width: u32, out: &mut [u32]) {
     if width == 0 {
         out.fill(0);
@@ -147,8 +81,6 @@ fn unpack(bytes: &[u8], width: u32, out: &mut [u32]) {
     }
 }
 
-/// The step of a list whose largest weight is `max`: positive, and 255 steps
-/// reach `max`. `f32` arithmetic is avoided where it could round the wrong way.
 fn scale_for(max: f32) -> f32 {
     let mut scale = (max as f64 / LEVELS as f64) as f32;
     if scale == 0.0 {
@@ -160,10 +92,6 @@ fn scale_for(max: f32) -> f32 {
     scale
 }
 
-/// The level `q` with `q * scale <= weight <= (q + 1) * scale`, for a weight
-/// of at most `255 * scale`. The products are exact in `f64` (a 24-bit
-/// mantissa times a 9-bit integer), so the checks below are exact too; only
-/// the first guess is rounded.
 fn quantise(weight: f32, scale: f32) -> u8 {
     let (weight, scale) = (weight as f64, scale as f64);
     let mut level = (weight / scale).floor().clamp(0.0, LEVELS as f64) as u32;
@@ -176,17 +104,6 @@ fn quantise(weight: f32, scale: f32) -> u8 {
     level as u8
 }
 
-/// Builds an index in a bounded amount of memory.
-///
-/// The caller drives it with the same sequence of rows several times:
-///
-/// 1. [`IndexBuilder::count_row`] for every row, then [`IndexBuilder::plan`],
-///    which returns how many passes follow;
-/// 2. for each pass, [`IndexBuilder::add_row`] for every row in the order of
-///    step 1, then [`IndexBuilder::end_pass`];
-/// 3. [`IndexBuilder::finish`].
-///
-/// Rows without terms may be passed in every step; they are ignored.
 pub struct IndexBuilder {
     final_path: PathBuf,
     model: String,
@@ -204,9 +121,7 @@ pub struct IndexBuilder {
     seen: Vec<bool>,
     ranges: Vec<(u32, u32)>,
     postings_total: u64,
-    /// Bytes of postings written so far.
     written: u64,
-    /// `(offset, count, scale)` of every term finished so far, in term order.
     directory: Vec<(u64, u32, f32)>,
     pass: usize,
 
@@ -217,9 +132,6 @@ pub struct IndexBuilder {
 }
 
 impl IndexBuilder {
-    /// A builder that will write `path` atomically. `memory_postings` bounds
-    /// the postings held in memory per pass (8 bytes each); a single term with
-    /// more postings than that still forms one pass of its own.
     pub fn new(
         path: &Path,
         model: &str,
@@ -286,8 +198,6 @@ impl IndexBuilder {
         Ok(())
     }
 
-    /// Fix the slots and the passes. Returns the number of passes that follow
-    /// (zero when no row has a term).
     pub fn plan(&mut self) -> Result<usize> {
         let rows = self.ids.len();
         if rows == 0 {
@@ -324,7 +234,6 @@ impl IndexBuilder {
         self.out = Some(BufWriter::with_capacity(1 << 20, temp));
         self.directory = Vec::with_capacity(self.counts.len() + 1);
 
-        // Term ranges whose postings fit the budget; one pass per range.
         let (mut low, mut total) = (0u32, 0usize);
         for (term, &count) in self.counts.iter().enumerate() {
             let count = count as usize;
@@ -356,8 +265,6 @@ impl IndexBuilder {
         self.seen.iter_mut().for_each(|seen| *seen = false);
     }
 
-    /// Add one row of a pass. Rows are matched by `id`, not by position: the
-    /// table does not promise that two scans return them in the same order.
     pub fn add_row(&mut self, id: &str, indices: &[u32], values: &[f32]) -> Result<()> {
         if indices.is_empty() {
             return Ok(());
@@ -399,7 +306,6 @@ impl IndexBuilder {
         Ok(())
     }
 
-    /// Compress the pass's posting lists and append them to the file.
     pub fn end_pass(&mut self) -> Result<()> {
         if self.ordinal != self.rows {
             return Err(corrupt("a pass saw fewer rows than the counting scan"));
@@ -421,9 +327,6 @@ impl IndexBuilder {
         let mut chunk: Vec<u8> = Vec::with_capacity(96 << 10);
         let mut gaps = [0u32; BLOCK];
         for window in self.start.windows(2) {
-            // Rows arrive in whatever order the table scan returns them; slots
-            // are fixed by id, so sorting each list makes the file the same one
-            // however the scan was ordered (and keeps lists ascending by row).
             let list = &mut self.flat[window[0]..window[1]];
             list.sort_unstable_by_key(|&(slot, _)| slot);
             if list.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -467,9 +370,6 @@ impl IndexBuilder {
         Ok(())
     }
 
-    /// Write the directory, the ids and the trailer, then move the finished
-    /// file into place. `None` when no row had a term: there is nothing to
-    /// index and no file is written.
     pub fn finish(mut self) -> Result<Option<IndexStats>> {
         let Some(mut out) = self.out.take() else {
             return Ok(None);
@@ -575,9 +475,6 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
-/// Decode one posting list, calling `visit(slot, level)` in ascending slot
-/// order. The list must be exactly `count` postings long and end where
-/// `bytes` does; anything else, or a slot outside `rows`, is an error.
 fn for_each_posting(
     bytes: &[u8],
     count: usize,
@@ -619,7 +516,6 @@ fn for_each_posting(
     Ok(())
 }
 
-/// Where one term's posting list sits and how to read its weights.
 struct List {
     offset: u64,
     bytes: usize,
@@ -627,7 +523,6 @@ struct List {
     scale: f32,
 }
 
-/// A built index, opened for queries.
 pub struct InvertedFile {
     file: File,
     meta: IndexMeta,
@@ -641,9 +536,6 @@ pub struct InvertedFile {
 }
 
 impl InvertedFile {
-    /// Open and validate an index: the trailer's magic and format, and that
-    /// the file has exactly the length the trailer promises (a torn or
-    /// truncated file does not).
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
@@ -711,7 +603,6 @@ impl InvertedFile {
         &self.meta
     }
 
-    /// Rows with at least one term.
     pub fn len(&self) -> usize {
         self.rows
     }
@@ -720,7 +611,6 @@ impl InvertedFile {
         self.rows == 0
     }
 
-    /// The list of a term, or `None` when no row holds it.
     fn list(&self, term: u32) -> Result<Option<List>> {
         if term as usize >= self.terms {
             return Ok(None);
@@ -756,7 +646,6 @@ impl InvertedFile {
         }))
     }
 
-    /// Length of one term's posting list: what a query containing it reads.
     pub fn posting_len(&self, term: u32) -> Result<usize> {
         Ok(self.list(term)?.map_or(0, |list| list.count))
     }
@@ -776,20 +665,12 @@ impl InvertedFile {
         String::from_utf8(bytes).map_err(|_| corrupt("a row id is not UTF-8"))
     }
 
-    /// The ids, in ascending order, of a superset of the exact top-`k` rows
-    /// of `query`: every row of the top `k` by inner product, and every row
-    /// tied with the k-th. Rows sharing no term with `query` are not hits and
-    /// never returned. Score them from their exact vectors with the scan's
-    /// loop to get the scan's answer (see the module docs for why).
     pub fn candidates(&self, query: &SparseVector, k: usize) -> Result<Vec<String>> {
         if k == 0 || query.is_empty() || self.rows == 0 {
             return Ok(Vec::new());
         }
-        // `upper[row]`: sum of query weight x (level + 1) x scale, so at least
-        // the row's score. Positive exactly for the rows that share a term.
         let mut upper = vec![0f64; self.rows];
         let mut touched: Vec<u32> = Vec::new();
-        // At most how far below its upper bound a row's score can lie.
         let mut slack = 0f64;
         let mut buffer: Vec<u8> = Vec::new();
         for (&term, &weight) in query.indices().iter().zip(query.values()) {
@@ -848,8 +729,6 @@ mod tests {
 
     type Rows = Vec<(String, SparseVector)>;
 
-    /// What the store does today without an index: score every row, keep the
-    /// best `k`.
     fn full_scan(rows: &Rows, query: &SparseVector, k: usize) -> Vec<(f32, String)> {
         let mut top = TopK::new(k);
         for (id, row) in rows {
@@ -858,8 +737,6 @@ mod tests {
         top.into_sorted()
     }
 
-    /// What the store does with the index: score only the candidates, with
-    /// the same loop and the exact vectors.
     fn rescored(
         index: &InvertedFile,
         rows: &Rows,
@@ -875,8 +752,6 @@ mod tests {
         top.into_sorted()
     }
 
-    /// The whole guarantee: no row of the exact top-`k` is pruned, so scoring
-    /// the candidates gives the scan's answer, ids, order and f32 bits.
     fn assert_exact(index: &InvertedFile, rows: &Rows, query: &SparseVector, k: usize, ctx: &str) {
         let want = full_scan(rows, query, k);
         let candidates: HashSet<String> = index.candidates(query, k).unwrap().into_iter().collect();
@@ -889,9 +764,6 @@ mod tests {
         assert_eq!(rescored(index, rows, query, k), want, "{ctx}");
     }
 
-    /// Drive the builder the way the store does: one counting scan, then one
-    /// scan per pass. Every scan sees the rows in a different order, because
-    /// the table makes no promise that two scans agree.
     fn write(path: &Path, rows: &Rows, memory_postings: usize) -> Result<Option<IndexStats>> {
         let mut builder = IndexBuilder::new(path, "m", 7, 99, memory_postings)?;
         for (id, row) in rows {
@@ -923,7 +795,6 @@ mod tests {
             .collect()
     }
 
-    /// Deterministic LCG, so the property tests need no `rand` dependency.
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
@@ -961,7 +832,6 @@ mod tests {
         let candidates: HashSet<String> =
             index.candidates(&query, 10).unwrap().into_iter().collect();
 
-        // "c" shares no term with the query: it is not even a candidate.
         let expected: HashSet<String> = ["a", "b"].iter().map(|id| id.to_string()).collect();
         assert_eq!(candidates, expected);
         assert_eq!(
@@ -1012,9 +882,6 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
-    /// The boundary of every `k` below falls inside a group of 60 rows with
-    /// the same score: all of them must stay candidates, because which of
-    /// them is in the answer is decided by id, not by score.
     #[test]
     fn rows_tied_with_the_kth_score_are_all_candidates() {
         let dir = tempfile::tempdir().unwrap();
@@ -1051,8 +918,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// A product that underflows to zero leaves the row's score at zero until a
-    /// later term adds to it. The row must still be one hit, not two.
     #[test]
     fn a_row_whose_first_product_underflows_is_one_hit() {
         let dir = tempfile::tempdir().unwrap();
@@ -1075,8 +940,6 @@ mod tests {
             let data: Rows = (0..(20 + rng.next() % 200))
                 .map(|i| (format!("row-{i:04}"), random_vector(&mut rng, vocab, 12)))
                 .collect();
-            // 1 posting forces a pass per term; 7 a few terms per pass; the
-            // last holds the whole index at once.
             for budget in [1usize, 7, 1_000_000] {
                 let index = build(dir.path(), &data, budget);
                 for _ in 0..12 {
@@ -1095,9 +958,6 @@ mod tests {
         }
     }
 
-    /// The small corpora above are mostly returned whole (k is as large as
-    /// they are). Here the bounds actually prune, and must not prune a row of
-    /// the answer.
     #[test]
     fn pruning_never_loses_a_top_k_row_on_larger_corpora() {
         let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
@@ -1122,8 +982,6 @@ mod tests {
         }
     }
 
-    /// An index that returned every row would pass the tests above; the point
-    /// is that the table is read for a handful of rows, not all of them.
     #[test]
     fn a_selective_query_leaves_only_a_few_candidates() {
         let mut rng = Lcg(7);
@@ -1158,7 +1016,6 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Everything counts: ids, directory and trailer included.
         assert!(
             stats.bytes * 2 < stats.postings * 8,
             "{} bytes for {} postings",
@@ -1171,8 +1028,6 @@ mod tests {
         );
     }
 
-    /// Gaps of tens of thousands need 16-bit fields; a list that mixes small
-    /// and large gaps exercises the widths a small corpus never reaches.
     #[test]
     fn a_list_with_big_gaps_round_trips() {
         let dir = tempfile::tempdir().unwrap();
@@ -1202,11 +1057,6 @@ mod tests {
         assert_exact(&index, &data, &query, 2, "rare term, k 2");
     }
 
-    /// Found by searching for it: two rows whose exact `f32` scores are equal
-    /// (1.25), where the one that wins by id has the smaller *quantised* upper
-    /// bound, below the k-th bound by 5e-9. Without the margin that covers the
-    /// scan's own rounding the winner is pruned and the tie goes to the wrong
-    /// row. The weights are exact bit patterns, not decimal approximations.
     #[test]
     fn a_row_tied_with_the_kth_score_survives_f32_rounding_of_the_scan() {
         let w = f32::from_bits;
@@ -1230,9 +1080,6 @@ mod tests {
         assert_exact(&index, &data, &query, 1, "f32 tie");
     }
 
-    /// A score the scan cannot represent (it overflows `f32` to infinity and
-    /// is dropped) must neither be an answer nor push the bar above the rows
-    /// that are.
     #[test]
     fn rows_whose_score_overflows_do_not_hide_the_real_answers() {
         let dir = tempfile::tempdir().unwrap();
@@ -1351,26 +1198,20 @@ mod tests {
         let good = std::fs::read(&path).unwrap();
         let query = vector(&[(1, 1.0), (2, 1.0)]);
 
-        // Truncated: a torn copy must not be mistaken for an index.
         std::fs::write(&path, &good[..good.len() - 1]).unwrap();
         assert!(InvertedFile::open(&path).is_err());
-        // Shorter than its trailer.
         std::fs::write(&path, &good[..FOOTER_LEN - 1]).unwrap();
         assert!(InvertedFile::open(&path).is_err());
-        // Not an index at all (the trailer's magic is damaged).
         let mut bad = good.clone();
         let footer = bad.len() - FOOTER_LEN;
         bad[footer] ^= 0xFF;
         std::fs::write(&path, &bad).unwrap();
         assert!(InvertedFile::open(&path).is_err());
-        // A posting list whose first block claims an impossible width.
         let mut bad = good.clone();
         bad[0] = 0xFF;
         std::fs::write(&path, &bad).unwrap();
         let index = InvertedFile::open(&path).expect("the trailer is intact");
         assert!(index.candidates(&query, 5).is_err());
-        // A posting list that ends where the directory does not expect it:
-        // the width byte of the first block says 3 bits, not 0.
         let mut bad = good.clone();
         bad[0] = 3;
         std::fs::write(&path, &bad).unwrap();
@@ -1405,7 +1246,6 @@ mod tests {
         for terms in [&[5, 1][..], &[1, 1][..]] {
             let mut builder = IndexBuilder::new(&path, "m", 7, 99, 100).unwrap();
             assert!(builder.count_row("bad", "src", terms).is_err());
-            // A rejected row must not become a partial row in the next build.
             builder.count_row("good", "src", &[1, 5]).unwrap();
             for _ in 0..builder.plan().unwrap() {
                 builder.add_row("good", &[1, 5], &[1.0, 2.0]).unwrap();
@@ -1430,7 +1270,6 @@ mod tests {
                 let mut values: Vec<u32> = (0..len)
                     .map(|_| ((rng.next() << 8) ^ rng.next()) as u32 & mask)
                     .collect();
-                // The extremes are where a bit reader breaks.
                 values[0] = mask;
                 if len > 1 {
                     values[1] = 0;
@@ -1447,8 +1286,6 @@ mod tests {
         }
     }
 
-    /// The pruning is exact only if every stored weight sits inside the
-    /// interval its quantised value stands for, to the last bit.
     #[test]
     fn a_quantised_weight_is_bracketed_by_its_step() {
         let mut rng = Lcg(5);
@@ -1468,7 +1305,6 @@ mod tests {
             }
         }
         for _ in 0..200 {
-            // A list: its scale comes from its own maximum.
             let list: Vec<f32> = (0..50)
                 .map(|_| weights[(rng.next() as usize) % weights.len()])
                 .collect();

@@ -1,5 +1,3 @@
-//! Async LanceDB operations executed on the worker thread.
-
 use super::bm25_index::{self, Scope as Bm25Scope};
 use super::filters::{
     column_in_filter, filter_to_sql, has_sparse_filter, id_in_filter, missing_sparse_filter,
@@ -38,7 +36,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Candidate ids per `id IN (...)` predicate when rescoring.
 const RESCORE_CHUNK: usize = 512;
 
 pub(super) struct LanceDbInner {
@@ -46,21 +43,11 @@ pub(super) struct LanceDbInner {
     table: Table,
     dim: usize,
     indexing: IndexingConfig,
-    /// Directory the store lives in; the sparse inverted index sits in it,
-    /// next to `documents.lance`.
     store_dir: PathBuf,
     read_only: bool,
 }
 
 impl LanceDbInner {
-    /// Open the table for writing (creating it and applying schema
-    /// migrations when needed) or, with `read_only`, for concurrent reads
-    /// alongside a running sync.
-    ///
-    /// Read-only mode never writes: a missing table is [`MinSyncError::NeverSynced`]
-    /// instead of `create_empty_table`, and a table from before sparse
-    /// retrieval is an error instead of an in-place migration. Both cases are
-    /// resolved by running a sync, which holds the writer lock.
     pub(super) async fn open(
         uri: &str,
         dim: usize,
@@ -108,8 +95,6 @@ impl LanceDbInner {
         })
     }
 
-    /// A table written by the BM25 era (it has `lexical_text`) or any table
-    /// without the sparse columns.
     async fn needs_migration(table: &Table) -> Result<bool> {
         let schema = table.schema().await.map_err(to_store_error)?;
         Ok(schema.field_with_name("lexical_text").is_ok()
@@ -118,11 +103,6 @@ impl LanceDbInner {
                 .any(|field| schema.field_with_name(field.name()).is_err()))
     }
 
-    /// Turn a BM25-era table into a sparse-ready one in place: drop the FTS
-    /// index, add the sparse columns (all null, so every row reads as "not
-    /// encoded yet" and the next sync encodes them), then drop `lexical_text`.
-    /// Every step looks at the current state, so a run that was killed half
-    /// way picks up where it stopped. Dense vectors are never touched.
     async fn migrate(table: &Table) -> Result<()> {
         let indices = table.list_indices().await.map_err(to_store_error)?;
         for index in indices
@@ -157,8 +137,6 @@ impl LanceDbInner {
         Ok(())
     }
 
-    /// Replace-or-insert `docs` by `id` in ONE commit. (Was `delete` + `add`:
-    /// two commits, and the delete scanned every fragment.)
     pub(super) async fn upsert(&self, docs: Vec<Document>) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
@@ -168,8 +146,6 @@ impl LanceDbInner {
         self.merge_by_id(batch, true).await
     }
 
-    /// Append documents the caller knows are absent: a plain `add`, ~5x
-    /// cheaper than `merge_insert`, which has to join against the table.
     pub(super) async fn insert_new(&self, docs: Vec<Document>) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
@@ -184,14 +160,10 @@ impl LanceDbInner {
         Ok(())
     }
 
-    /// Rewrite `seen_token`/`path`/`heading_path` for every listed id in ONE
-    /// commit. Ids not present in the table are ignored, never inserted.
     pub(super) async fn update(&self, updates: Vec<DocumentUpdate>) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
-        // merge_insert rejects several source rows matching one target row;
-        // keep the last update per id, like `dedupe_documents` does for upsert.
         let mut last: std::collections::HashMap<&str, &DocumentUpdate> =
             std::collections::HashMap::with_capacity(updates.len());
         for update in &updates {
@@ -228,8 +200,6 @@ impl LanceDbInner {
         Ok(docs)
     }
 
-    /// Read only `content_hash` and the vector so reuse lookups never pull
-    /// chunk text (which can be megabytes for delimiter-less files).
     pub(super) async fn fetch_embeddings_by_content_hash(
         &self,
         hashes: Vec<String>,
@@ -269,9 +239,6 @@ impl LanceDbInner {
         self.scan_documents(None).await
     }
 
-    /// The next page of rows after `after`, in id order, read without the
-    /// vector column (the rebuild replaces it) so a page costs text and
-    /// sparse bytes only.
     pub(super) async fn scan_chunks(
         &self,
         after: Option<String>,
@@ -326,7 +293,6 @@ impl LanceDbInner {
         Ok(chunks)
     }
 
-    /// Existence check that projects only `id`: no vectors or text are read.
     pub(super) async fn existing_ids(&self, ids: Vec<String>) -> Result<HashSet<String>> {
         if ids.is_empty() {
             return Ok(HashSet::new());
@@ -354,10 +320,6 @@ impl LanceDbInner {
 
     pub(super) async fn delete_by_filter(&self, filter: Filter) -> Result<usize> {
         let sql = filter_to_sql(&filter)?;
-        // A delete that removes nothing still commits a new table version.
-        // The per-file stale sweep matches nothing for most files, so probe
-        // first (an index lookup once `id`/`path` are indexed) to keep those
-        // from piling up versions.
         if self
             .table
             .count_rows(Some(sql.clone()))
@@ -436,8 +398,6 @@ impl LanceDbInner {
         Ok(hits)
     }
 
-    /// Rows that hold no sparse vector from `model`, at most `limit`,
-    /// restricted to `scope` when given.
     pub(super) async fn rows_missing_sparse(
         &self,
         model: String,
@@ -478,8 +438,6 @@ impl LanceDbInner {
             .map_err(to_store_error)
     }
 
-    /// Fill the sparse columns of existing rows in ONE commit. Ids that are
-    /// not in the table are ignored, never inserted.
     pub(super) async fn set_sparse(
         &self,
         model: String,
@@ -488,7 +446,6 @@ impl LanceDbInner {
         if rows.is_empty() {
             return Ok(());
         }
-        // merge_insert rejects several source rows for one target row.
         let mut last: HashMap<&str, &(String, SparseVector)> = HashMap::with_capacity(rows.len());
         for row in &rows {
             last.insert(row.0.as_str(), row);
@@ -499,7 +456,6 @@ impl LanceDbInner {
         self.merge_by_id(batch, false).await
     }
 
-    /// Reads only `content_hash` and the sparse columns: no chunk text.
     pub(super) async fn fetch_sparse_by_content_hash(
         &self,
         model: String,
@@ -537,9 +493,6 @@ impl LanceDbInner {
         Ok(found)
     }
 
-    /// Exact top-`topk` by inner product. The two sparse columns of every
-    /// matching row are streamed batch by batch into a bounded heap, so the
-    /// table is never materialized; only the winners' metadata is read after.
     pub(super) async fn query_sparse(
         &self,
         model: String,
@@ -591,18 +544,12 @@ impl LanceDbInner {
                 by_id.insert(hit.doc_id.clone(), hit);
             }
         }
-        // A row replaced between the scan and this read simply drops out.
         Ok(ranked
             .into_iter()
             .filter_map(|(_, id)| by_id.remove(&id))
             .collect())
     }
 
-    /// Exact top-`topk` by Okapi BM25 over stored chunk `text`. Answers from
-    /// the compressed on-disk BM25 inverted index (`bm25-index.inv`) when it
-    /// matches this table version and language, falling back to a streaming
-    /// table scan otherwise. Only the winning `topk` rows' full metadata is
-    /// fetched from LanceDB.
     pub(super) async fn query_bm25(
         &self,
         query: String,
@@ -797,8 +744,6 @@ impl LanceDbInner {
         self.build_bm25_index().await.map(|_| ())
     }
 
-    /// The scan: the sparse columns of every matching row are streamed batch
-    /// by batch into a bounded heap, so the table is never materialized.
     async fn ranked_by_scan(
         &self,
         model: &str,
@@ -829,8 +774,6 @@ impl LanceDbInner {
         Ok(top.into_sorted())
     }
 
-    /// Identity of the table version this handle reads: what an index must
-    /// have been built from to describe it.
     async fn table_identity(&self) -> Result<(u64, u128)> {
         let native = self
             .table
@@ -840,14 +783,6 @@ impl LanceDbInner {
         Ok((manifest.version, manifest.timestamp_nanos))
     }
 
-    /// The answer through the inverted index, when one exists, was built from
-    /// exactly this table version and model, and can evaluate `filter`.
-    /// `None` means "scan". Any trouble with the index is `None`, never an
-    /// error: it is a copy, the table is the truth.
-    ///
-    /// The index names a superset of the top `topk`; those rows' exact
-    /// vectors are read from the table and scored with the scan's own loop,
-    /// so the ranking is the scan's, not an approximation of it.
     async fn ranked_from_index(
         &self,
         model: &str,
@@ -876,7 +811,6 @@ impl LanceDbInner {
                         return Ok(None);
                     }
                 };
-                // Reading most of the table by id costs more than scanning it.
                 if candidates.len() > sparse_index::max_candidates(file.len()) {
                     return Ok(None);
                 }
@@ -887,7 +821,6 @@ impl LanceDbInner {
         }
     }
 
-    /// The exact top-`topk` among the rows `ids`, scored from the table.
     async fn rescore(
         &self,
         model: &str,
@@ -921,13 +854,6 @@ impl LanceDbInner {
         Ok(top.into_sorted())
     }
 
-    /// Build the index for the table as it is now, for the one model and
-    /// source its sparse rows belong to. Returns whether an index describes
-    /// the table afterwards.
-    ///
-    /// The rows are scanned once to count terms and once more per memory
-    /// budget's worth of terms. Only a writer calls this, under the store
-    /// lock, so the table does not change between the scans.
     async fn build_sparse_index(&self) -> Result<bool> {
         let Some((model, source_id)) = self.sparse_model_and_source().await? else {
             sparse_index::remove(&self.store_dir)?;
@@ -943,12 +869,6 @@ impl LanceDbInner {
             sparse_index::remove(&self.store_dir)?;
             return Ok(false);
         }
-        // Rows that still wait for their vector mean the sparse phase has not
-        // run yet (a sync flushes once before it and once after): the index
-        // would be thrown away by the next flush, and a query before then
-        // scans anyway. The stale file goes now so nothing can mistake it.
-        // A persistently failing sparse row also intentionally keeps the
-        // sidecar disabled; queries use the encoded subset via the scan.
         if self
             .table
             .count_rows(Some(missing_sparse_filter(&model)))
@@ -1008,9 +928,6 @@ impl LanceDbInner {
         Ok(builder.finish()?.is_some())
     }
 
-    /// The one model the table's sparse rows come from and the one source
-    /// they belong to, or `None` when the table holds sparse rows from several
-    /// models or sources (the scan handles those) or none at all.
     async fn sparse_model_and_source(&self) -> Result<Option<(String, String)>> {
         let mut stream = self
             .table
@@ -1042,13 +959,6 @@ impl LanceDbInner {
         Ok(found)
     }
 
-    /// End-of-sync maintenance. Folds new rows into the search indexes and
-    /// prunes old versions, and compacts only once fragments pile up. A sync
-    /// that adds a few files therefore appends fragments instead of rewriting
-    /// the whole table: every rewrite leaves the previous copy on disk until
-    /// the prune window passes, so callers that sync often would otherwise
-    /// hold many table-sized copies at once. [`Self::optimize`] compacts
-    /// unconditionally.
     pub(super) async fn flush(&self) -> Result<()> {
         compact_if_fragmented(
             &self.table,
@@ -1063,8 +973,6 @@ impl LanceDbInner {
         self.maintain_bm25_index().await
     }
 
-    /// Full maintenance for `minsync optimize`: compact every fragment under
-    /// the target size, then refresh the search indexes and prune.
     pub(super) async fn optimize(&self) -> Result<()> {
         self.table
             .optimize(OptimizeAction::Compact {
@@ -1080,10 +988,6 @@ impl LanceDbInner {
         self.maintain_bm25_index().await
     }
 
-    /// Leave the inverted index describing the table as it is now (or no
-    /// index, when the option is off or the table is too small to need one).
-    /// Runs last in `flush`: compaction and index maintenance each commit a
-    /// new table version, and an index belongs to exactly one.
     async fn maintain_sparse_index(&self) -> Result<()> {
         if self.read_only {
             return Ok(());
@@ -1095,10 +999,6 @@ impl LanceDbInner {
         self.build_sparse_index().await.map(|_| ())
     }
 
-    /// Mid-sync maintenance: keep `id`/`path` scalar indexes current (so the
-    /// per-file filters stay index lookups instead of fragment scans), compact
-    /// when fragments pile up, and prune old versions. Never retrains the
-    /// ANN/FTS indexes — that stays in [`Self::flush`].
     pub(super) async fn checkpoint(&self) -> Result<()> {
         compact_if_fragmented(
             &self.table,
@@ -1111,12 +1011,6 @@ impl LanceDbInner {
     }
 
     async fn prune(&self) -> Result<()> {
-        // Keep recent versions alive long enough for lock-free concurrent
-        // readers (`minsync query` no longer takes the writer lock): a reader
-        // pins the latest version at open time, so pruning only versions older
-        // than this window guarantees an in-flight query's files survive.
-        // `delete_unverified: false` never deletes files Lance could not
-        // verify as unreferenced.
         self.table
             .optimize(OptimizeAction::Prune {
                 older_than: Some(chrono::Duration::minutes(10)),
@@ -1161,7 +1055,6 @@ impl LanceDbInner {
         })
     }
 
-    /// Whether an inverted index describes the table as this handle reads it.
     pub(super) async fn sparse_index_ready(&self) -> Result<bool> {
         if !self.indexing.sparse_inverted_index {
             return Ok(false);
@@ -1173,7 +1066,6 @@ impl LanceDbInner {
         Ok(sparse_index::matches_table(file.meta(), version, timestamp))
     }
 
-    /// Whether a BM25 inverted index describes the table as this handle reads it.
     pub(super) async fn bm25_index_ready(&self) -> Result<bool> {
         if !self.indexing.bm25_inverted_index {
             return Ok(false);
@@ -1303,13 +1195,11 @@ mod sparse_path_tests {
             indexed.unwrap(),
             store.ranked_by_scan("m", &query, None, 1).await.unwrap()
         );
-        // Every row matches this term; avoid expensive lookups of most rows.
         let broad = SparseVector::from_pairs([(0, 1.0)]);
         assert_eq!(
             store.ranked_from_index("m", &broad, None, 1).await.unwrap(),
             None
         );
-        // A write makes the sidecar ineligible until rebuilt.
         store
             .set_sparse("m".into(), vec![("d042".into(), SparseVector::default())])
             .await

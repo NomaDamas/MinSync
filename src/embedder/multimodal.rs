@@ -1,12 +1,3 @@
-//! Multimodal (text + image) embedder backed by `inl-vision` (EmbeddingGemma 2)
-//! and `inl serve --multimodal` / `minsync serve --multimodal`.
-//!
-//! Texts and images map into one shared vector space (768 dimensions for
-//! `google/embeddinggemma-2`). Text inputs still get the configured query /
-//! passage prefixes; standalone image inputs are sent as raw encoded bytes
-//! (PNG / JPEG / WebP) with no text prefix so the vision tower encodes the
-//! pixels directly.
-
 use crate::config::EmbedderConfig;
 use crate::embedder::{Embedder, ImageInput, MediaInput, MediaKind};
 use crate::error::{MinSyncError, Result};
@@ -22,11 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-/// Default context length for `inl-vision`'s EmbeddingGemma 2.
 pub(crate) const DEFAULT_MULTIMODAL_MAX_LENGTH: usize = 8192;
 
-/// Strip `native-multimodal:` (or `native:`) from an embedder id and reject an
-/// empty model name.
 pub(crate) fn parse_multimodal_model_id(id: &str) -> Result<&str> {
     let model = id
         .strip_prefix("native-multimodal:")
@@ -40,8 +28,6 @@ pub(crate) fn parse_multimodal_model_id(id: &str) -> Result<&str> {
     Ok(model)
 }
 
-/// The towers `[embedder] modalities` names (all four when it is unset). Text is required: it is
-/// the tower the others are pooled by.
 pub(crate) fn configured_modalities(settings: &EmbedderConfig) -> Result<Vec<Modality>> {
     let Some(names) = &settings.modalities else {
         return Ok(vec![
@@ -77,7 +63,6 @@ pub(crate) fn configured_modalities(settings: &EmbedderConfig) -> Result<Vec<Mod
     Ok(modalities)
 }
 
-/// Whether the configured towers include the one `kind` needs.
 pub(crate) fn serves_media(settings: &EmbedderConfig, kind: MediaKind) -> bool {
     let wanted = match kind {
         MediaKind::Audio => Modality::Audio,
@@ -86,8 +71,6 @@ pub(crate) fn serves_media(settings: &EmbedderConfig, kind: MediaKind) -> bool {
     configured_modalities(settings).is_ok_and(|modalities| modalities.contains(&wanted))
 }
 
-/// Build `inl-vision` options from `[embedder]`: the towers `modalities` names (all of them by
-/// default; leave `audio` and `video` out to keep their weights unloaded).
 pub fn multimodal_options(settings: &EmbedderConfig) -> Result<MultimodalOptions> {
     let defaults = MultimodalOptions::default();
     if settings.batch_size == 0 {
@@ -122,14 +105,12 @@ pub fn multimodal_options(settings: &EmbedderConfig) -> Result<MultimodalOptions
     })
 }
 
-/// In-process multimodal embedder over `inl-vision` (`MultimodalEmbedder`).
 pub struct NativeMultimodalEmbedder {
     model_id: String,
     max_length: usize,
     query_prefix: Option<String>,
     passage_prefix: Option<String>,
     engine: Arc<dyn MultimodalEngine>,
-    /// The media kinds the configured towers can embed.
     media: Vec<MediaKind>,
 }
 
@@ -169,7 +150,6 @@ impl NativeMultimodalEmbedder {
         }
     }
 
-    /// Underlying engine for `minsync serve --multimodal`.
     pub fn into_engine(self) -> Arc<dyn MultimodalEngine> {
         self.engine
     }
@@ -276,9 +256,6 @@ impl Embedder for NativeMultimodalEmbedder {
     }
 }
 
-/// Served multimodal embedder: uses a running `inl serve --multimodal` /
-/// `minsync serve --multimodal` daemon when one is alive, falling back to the
-/// in-process [`NativeMultimodalEmbedder`] otherwise.
 pub struct ServedMultimodalEmbedder {
     local: Box<dyn Embedder>,
     state_dir: PathBuf,
@@ -450,7 +427,6 @@ impl ServedMultimodalEmbedder {
     async fn embed_media_remote(&self, media: &[MediaInput]) -> Option<Result<Vec<Vec<f32>>>> {
         let remote = self.remote().await?;
         let mut vectors = Vec::with_capacity(media.len());
-        // A window is a megabyte or two; a few per request stay well inside the server's body limit.
         let chunk_size = self.batch_size.min(remote.max_inputs).clamp(1, 2);
         for batch in media.chunks(chunk_size) {
             let payload: Vec<serde_json::Value> = batch
@@ -487,8 +463,6 @@ impl ServedMultimodalEmbedder {
     async fn embed_images_remote(&self, images: &[ImageInput]) -> Option<Result<Vec<Vec<f32>>>> {
         let remote = self.remote().await?;
         let mut vectors = Vec::with_capacity(images.len());
-        // Keep image batches small so base64 payloads stay comfortably inside
-        // the server's 32 MiB request body limit.
         let chunk_size = self.batch_size.min(remote.max_inputs).clamp(1, 4);
         for batch in images.chunks(chunk_size) {
             let payload: Vec<serde_json::Value> = batch
@@ -734,7 +708,6 @@ mod tests {
         assert!(!serves_media(&settings, MediaKind::Audio));
         assert!(serves_media(&settings, MediaKind::Video));
 
-        // Text is the tower the others are pooled by; an unknown name is a typo.
         settings.modalities = Some(vec!["image".into()]);
         assert!(multimodal_options(&settings).is_err());
         settings.modalities = Some(vec!["text".into(), "sound".into()]);
@@ -742,8 +715,6 @@ mod tests {
         assert!(error.contains("sound"), "{error}");
     }
 
-    /// Echo of what a media request carried: `[3.0 or 4.0, decoded byte count]` for an audio or
-    /// a video input.
     struct MediaMock;
 
     impl Respond for MediaMock {

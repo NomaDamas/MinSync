@@ -1,7 +1,3 @@
-//! Incremental sync orchestration: locking, transaction lifecycle, manifest
-//! diffing, and cursor advancement. Per-file work lives in [`indexer`];
-//! result accounting helpers live in [`result`].
-
 mod indexer;
 pub(crate) mod reembed;
 mod reporter;
@@ -33,12 +29,8 @@ pub use reporter::{ProgressReporter, DEFAULT_HEARTBEAT_SECONDS};
 pub struct MinSync {
     root: PathBuf,
     minsync_dir: PathBuf,
-    /// Overrides `[sync] checkpoint_every_files` (0 disables checkpoints).
     checkpoint_every: Option<usize>,
-    /// Machine-readable progress stream (`--progress jsonl`); `None` = off.
     progress: Option<Arc<ProgressReporter>>,
-    /// Encodes the sparse (SPLADE) vector of every stored row. Without one a
-    /// sync is dense-only and leaves the sparse columns alone.
     sparse: Option<Arc<dyn SparseEncoder>>,
 }
 
@@ -54,23 +46,16 @@ impl MinSync {
         }
     }
 
-    /// Checkpoint every `files` processed files instead of the configured
-    /// `[sync] checkpoint_every_files`. `0` disables checkpoints.
     pub fn with_checkpoint_every(mut self, files: usize) -> Self {
         self.checkpoint_every = Some(files);
         self
     }
 
-    /// Stream machine-readable progress events (`start`, `batch`,
-    /// `heartbeat`, `done`) to `reporter` while syncing.
     pub fn with_progress(mut self, reporter: Arc<ProgressReporter>) -> Self {
         self.progress = Some(reporter);
         self
     }
 
-    /// Encode a sparse vector for every stored row at the end of each sync
-    /// (the rows this run wrote, and any older row that has none from this
-    /// model), and record the model in the cursor.
     pub fn with_sparse_encoder(mut self, encoder: Arc<dyn SparseEncoder>) -> Self {
         self.sparse = Some(encoder);
         self
@@ -80,7 +65,6 @@ impl MinSync {
         &self.minsync_dir
     }
 
-    /// Initialize `.minsync/` with a default config and baseline manifest.
     pub fn init(&self, force: bool, embedder_id: &str, chunker_id: &str) -> Result<Config> {
         self.init_with_options(
             force,
@@ -92,9 +76,6 @@ impl MinSync {
         )
     }
 
-    /// Initialize `.minsync/` with independent retriever toggles:
-    /// `embedder_id` / `sparse_id` accept `"auto"` (hardware-probed), `"none"`
-    /// (disabled), or an explicit model id; `bm25_enabled` toggles BM25.
     pub fn init_with_options(
         &self,
         force: bool,
@@ -148,8 +129,6 @@ impl MinSync {
         }
 
         config.save(&self.minsync_dir.join("config.toml"))?;
-        // Baseline only (the first sync is always full): a file that cannot
-        // be read here is skipped and reported by that sync, not fatal.
         Manifest::scan_with_baseline_stats_and_max_file_bytes(
             &self.root,
             &source_id,
@@ -193,13 +172,6 @@ impl MinSync {
         Ok(staging)
     }
 
-    /// Rebuild every dense vector with `embedder` and make it the index's
-    /// embedder, then run a normal sync so files that changed meanwhile are
-    /// picked up. Takes the writer lock like `sync`.
-    ///
-    /// The rebuild reads the stored chunks, so it also covers a store whose
-    /// files are gone; the follow-up sync is what notices them. With
-    /// `dry_run` it only probes the embedder and reports the plan.
     pub async fn reembed(
         &self,
         chunker: &dyn Chunker,
@@ -227,13 +199,8 @@ impl MinSync {
         let live = collection_store_path(&self.minsync_dir, &config.collection.path)?;
         let mut rebuilt: Option<reembed::Reembedded> = None;
         let mut probed: Option<EmbedderIdentity> = None;
-        // Nothing to rebuild on a workspace that was never synced (the next
-        // sync builds it with this embedder) or when the vectors already
-        // come from it and no rebuild was left half done.
         let marker = reembed::load_marker(&self.minsync_dir);
         let differs = embedder_change(&config, embedder, &cursor)?.is_some();
-        // A run killed after the swap but before the cursor said so: the live
-        // store already holds the new vectors and the staging store is gone.
         let swapped = marker
             .as_ref()
             .is_some_and(|marker| !self.minsync_dir.join(&marker.staging).exists());
@@ -273,13 +240,8 @@ impl MinSync {
             cursor.save(&cursor_path)?;
             reembed::finish(&self.minsync_dir);
         } else if needs_rebuild {
-            // One short embedding before any staging store exists: a wrong
-            // `dimension`, an unloadable model or an unreachable endpoint
-            // stops here instead of after the first page.
             probed = Some(reembed::probe(&config, embedder).await?);
             let make_store = |path: &Path| crate::vectorstore::create_vectorstore(&config, path);
-            // The old vectors' store is read at the width it holds, not the
-            // configured (new) one.
             let live_store = crate::vectorstore::create_vectorstore_readonly_with_dimension(
                 &config,
                 &live,
@@ -296,9 +258,6 @@ impl MinSync {
             )
             .await?;
             drop(live_store);
-            // Swap, then record the new embedder, then forget the rebuild. A
-            // run killed in between finds the marker still there and redoes
-            // only the steps that are left (each is a no-op once done).
             reembed::swap_in(&self.minsync_dir, &live)?;
             if let Some(mut cursor) = cursor {
                 cursor.embedder_id = target.model.clone();
@@ -322,12 +281,6 @@ impl MinSync {
     }
 }
 
-/// Fingerprint of everything that changes what a processed file writes to
-/// the store. A resume log is only trusted when this matches, so editing the
-/// chunker/normalizer/embedder between a crash and the retry
-/// re-indexes instead of silently keeping rows built the old way. The sparse
-/// encoder is not part of it: the sparse phase is driven by the store, so a
-/// changed model is found by what the rows hold, not by the resume log.
 fn config_fingerprint(config: &Config, chunker: &dyn Chunker, embedder: &dyn Embedder) -> String {
     let material = serde_json::json!({
         "chunker": &config.chunker,
@@ -344,12 +297,6 @@ fn config_fingerprint(config: &Config, chunker: &dyn Chunker, embedder: &dyn Emb
     )
 }
 
-/// Why the index cannot be written to (or read densely) with `embedder`, or
-/// `None` when it can. An interrupted rebuild leaves the live store with its
-/// old vectors, which the cursor still describes, so the comparison is the
-/// same: only a finished rebuild changes what the cursor says. A switch
-/// between a dense embedder and `none` is a change too (the vector column is
-/// a different width).
 pub(crate) fn embedder_change(
     config: &Config,
     embedder: &dyn Embedder,
@@ -409,7 +356,6 @@ pub(crate) fn collection_store_path(minsync_dir: &Path, configured_path: &str) -
 }
 
 impl MinSync {
-    /// Incrementally synchronize changed files into the supplied vector store.
     pub async fn sync(
         &self,
         chunker: &dyn Chunker,
@@ -434,7 +380,6 @@ impl MinSync {
     ) -> Result<SyncResult> {
         let outcome = self.sync_run(chunker, embedder, store, full, dry_run).await;
         if outcome.is_err() {
-            // No `done` for a failed run; just stop the heartbeat.
             if let Some(progress) = &self.progress {
                 progress.abort();
             }
@@ -472,19 +417,11 @@ impl MinSync {
         } else {
             None
         };
-        // The stored vectors must have been built by the embedder this run
-        // writes with. An index built by another one would end up with two
-        // models' vectors in one column (same dimension) or a store error
-        // (different one); name the cause and the remedy instead.
         if !dry_run {
             if let Some(why) = embedder_change(&config, embedder, &stored_cursor)? {
                 return Err(MinSyncError::EmbedderChanged { why });
             }
         }
-        // A baseline manifest from `init` is not evidence that the index was
-        // populated. Trust the pair only when the cursor describes the exact
-        // manifest on disk; a crash between writing either file forces a safe
-        // full sync on the next run.
         let has_completed_sync = matches!(
             (&stored_cursor, &stored_manifest),
             (Some(cursor), Some(manifest))
@@ -495,7 +432,6 @@ impl MinSync {
         let initial_sync = !has_completed_sync;
         let full = full || initial_sync;
 
-        // Read the interrupted run's log BEFORE clearing its txn marker.
         let resume_state = Journal::load(&progress_path).into_ledger(&progress_path);
         if txn_path.exists() {
             Transaction::remove(&txn_path)?;
@@ -511,8 +447,6 @@ impl MinSync {
         let scan_baseline = if full { None } else { stored_manifest.as_ref() };
         let start = std::time::Instant::now();
         let skip_failures = config.sync.on_file_error == OnFileError::Skip;
-        // Entries the scan could not inspect are carried over from the stored
-        // manifest: unknown, never deleted (issue #79).
         let (new_manifest, scan_stats, unknown_paths) =
             Manifest::scan_keeping_unknown_with_max_file_bytes(
                 &self.root,
@@ -523,8 +457,6 @@ impl MinSync {
             )?;
         let scan_errors = scan_stats.errors;
         if !skip_failures {
-            // `on_file_error = "fail"`: abort on the first unreadable entry,
-            // naming it.
             if let Some(first) = scan_errors.first() {
                 return Err(MinSyncError::Manifest(format!(
                     "{}: {}",
@@ -532,8 +464,6 @@ impl MinSync {
                 )));
             }
         }
-        // `on_file_error = "skip"`: an unreadable entry is also a skipped
-        // file, so the run is `partial` (exit 6) and the next sync retries it.
         let scan_failures: Vec<FileFailure> = if skip_failures {
             scan_errors
                 .iter()
@@ -553,8 +483,6 @@ impl MinSync {
         let unknown_set: HashSet<&str> = unknown_paths.iter().map(String::as_str).collect();
         let mut changes = Manifest::diff(&old_manifest, &new_manifest);
         changes.retain(|change| !unknown_set.contains(change_path(change).as_str()));
-        // A sweep must spare rows of paths this run could not inspect and of
-        // files it skipped (their old rows stay searchable until they succeed).
         let sweep_filter = |sync_token: &str, failed: &[FileFailure]| {
             let mut filters = vec![
                 Filter::Eq("source_id".to_string(), config.source_id.clone()),
@@ -655,10 +583,6 @@ impl MinSync {
             return Ok(result);
         }
 
-        // Resuming an interrupted run: reuse its sync token (the end-of-run
-        // full sweep deletes rows whose `seen_token` differs, so files the
-        // earlier run already committed must keep carrying it) and skip the
-        // files it logged as done.
         let fingerprint = config_fingerprint(&config, chunker, embedder);
         let expected = RunHeader::new(
             VECTOR_STAGE,
@@ -698,8 +622,6 @@ impl MinSync {
             .unwrap_or(config.sync.checkpoint_every_files);
         let batch_files = config.sync.batch_files.max(1);
 
-        // Classify every change once: count it, and queue what still has to
-        // be written (resumed files are already committed).
         let mut pending: Vec<(BatchItem, Option<String>)> = Vec::new();
         for change in &changes {
             let (path, kind, content_hash) = match change {
@@ -735,9 +657,6 @@ impl MinSync {
                 BatchItem {
                     path: path.clone(),
                     kind,
-                    // Logged by the interrupted run but changed since: its old
-                    // rows carry the reused token, so the stale sweep cannot
-                    // tell them from fresh ones. Clear the path first.
                     purge_first: status == Status::Superseded,
                 },
                 content_hash,
@@ -762,13 +681,8 @@ impl MinSync {
         let mut since_checkpoint = 0usize;
         let mut systemic_streak = 0usize;
         let mut cursor_at = 0usize;
-        // Sparse vectors are built batch by batch, so every committed batch
-        // is searchable in every mode before the next one starts (a first
-        // sync answers queries from what it has committed so far).
         let mut sparse = sparse_phase::CatchUp::default();
         while cursor_at < pending.len() {
-            // Never let a batch straddle a checkpoint boundary, so the
-            // checkpoint cadence stays exactly `checkpoint_every` files.
             let room = if checkpoint_every > 0 {
                 checkpoint_every - since_checkpoint
             } else {
@@ -808,11 +722,6 @@ impl MinSync {
                 }
             }
 
-            // An edited file is replaced in three steps, and a sparse query must find the file after
-            // each of them: (1) `index_batch` adds the new rows, (2) the sparse step gives them their
-            // vectors, (3) only then are the old rows swept. The old rows are the only ones a sparse
-            // query can find until step 2 is done, so sweeping them earlier (as part of the batch)
-            // dropped the file from every lexical search while its new rows waited to be encoded.
             if let Some(encoder) = &self.sparse {
                 let written: Vec<String> = group
                     .iter()
@@ -832,9 +741,6 @@ impl MinSync {
                 }
             }
 
-            // A file whose new rows did not land keeps its old ones: they stay searchable until it
-            // succeeds. A sweep error aborts the run; nothing is journaled yet, so the next run redoes
-            // this batch and sweeps again (the old rows still carry the old token).
             let failed_paths: HashSet<&str> = result.files_failed[failed_before..]
                 .iter()
                 .map(|failure| failure.path.as_str())
@@ -850,13 +756,6 @@ impl MinSync {
             result.chunks_deleted +=
                 sweep_stale_rows(store, &config.source_id, &sync_token, replaced)?;
 
-            // Phase two of the stage commit contract. The store commits of
-            // this batch have returned (`index_batch` and the sweep above), and only now
-            // are completions made durable, so a recorded path is always safe
-            // to skip on resume: a recorded file has no old rows left. A crash right here
-            // repeats the batch, which is harmless because the commits are idempotent. One
-            // fsync for the whole batch. Failures are recorded as failures and never
-            // count as done, so a resumed run retries them.
             journal.append(&completion_records(
                 group,
                 &result.files_failed[failed_before..],
@@ -892,11 +791,6 @@ impl MinSync {
 
         store.flush()?;
 
-        // The rest of the sparse phase: every row still lacking a vector
-        // from the current model (rows from before sparse retrieval, a model
-        // change, an interrupted run). A failed file keeps its dense rows
-        // (their text is fine) and is retried by the next sync like any
-        // skipped file.
         let dense_failures = result.files_failed.len();
         let mut sparse_complete = true;
         if let Some(encoder) = &self.sparse {
@@ -914,13 +808,7 @@ impl MinSync {
             store.flush()?;
         }
 
-        // A skipped file must be retried by the next sync, so the saved
-        // manifest keeps its previous entry (or none, if it was never
-        // indexed) instead of recording it as done.
         let mut saved_manifest = new_manifest.clone();
-        // Only a matching cursor/manifest pair proves that stored entries
-        // correspond to indexed chunks. In particular, `init`'s baseline and
-        // a manifest left behind by an interrupted commit are not trusted.
         let prior_indexed_manifest = if has_completed_sync {
             stored_manifest.as_ref()
         } else {
@@ -948,13 +836,8 @@ impl MinSync {
             embedder_id: embedder.id().to_string(),
             embedder: Some(EmbedderIdentity::of(&config, embedder)?),
             collection_path: config.collection.path.clone(),
-            // Only a complete sparse phase proves every row is searchable by
-            // this model; a partial one leaves the cursor as it was, so a
-            // sparse query refuses the index until a sync finishes the job.
             sparse_id: match &self.sparse {
                 Some(encoder) if sparse_complete => Some(encoder.id().to_string()),
-                // No encoder this run: any chunk it wrote has no sparse
-                // vector, so the index no longer covers every row.
                 None if result.chunks_added == 0 => stored_cursor
                     .as_ref()
                     .and_then(|cursor| cursor.sparse_id.clone()),
@@ -976,9 +859,6 @@ impl MinSync {
         Ok(result)
     }
 
-    /// One step of the run's sparse phase over `scope` (the whole store when
-    /// `None`), reporting each failed file as it is found. Under
-    /// `on_file_error = "fail"` the first failure ends the sync.
     async fn sparse_step(
         &self,
         phase: &mut sparse_phase::CatchUp,
@@ -1011,12 +891,8 @@ impl MinSync {
     }
 }
 
-/// Stage identity in the run ledger header.
 const VECTOR_STAGE: &str = "vector";
 
-/// Completion records for one batch whose store commits have returned: a
-/// committed (or deleted) record per file that made it, and a failure record
-/// — never a completion — per file listed in `failures`.
 fn completion_records(
     group: &[(BatchItem, Option<String>)],
     failures: &[FileFailure],
@@ -1054,7 +930,6 @@ mod tests {
     use crate::vectorstore::memory::InMemoryStore;
     use tempfile::TempDir;
 
-    /// Single-file convenience over [`index_batch`] for per-file tests.
     async fn index_file(
         root: &Path,
         path: &str,
@@ -1593,8 +1468,6 @@ mod tests {
         assert_eq!(store.doc_count(), 0);
     }
 
-    /// Always emits a non-finite vector for texts containing `poison` and
-    /// counts single-text calls; `deterministic` mirrors in-process backends.
     struct CountingPoisonEmbedder {
         deterministic: bool,
         single_calls: std::sync::atomic::AtomicUsize,
@@ -1649,8 +1522,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_deterministic_embedder_is_not_re_run_on_identical_non_finite_input() {
-        // The initial embed of a lone chunk is itself a single-text call, so
-        // one extra single-chunk attempt means 2 calls in total.
         assert_eq!(single_calls_until_non_finite_failure(true).await, 2);
     }
 
@@ -1659,8 +1530,6 @@ mod tests {
         assert_eq!(single_calls_until_non_finite_failure(false).await, 4);
     }
 
-    /// Emits NaN for the first chunk of every multi-text batch, mimicking a
-    /// GPU backend that corrupts one row of a large batch.
     struct NanInBatchEmbedder {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -1681,7 +1550,6 @@ mod tests {
         }
     }
 
-    /// Always emits a non-finite vector for texts containing `poison`.
     struct PoisonEmbedder;
 
     #[async_trait::async_trait]
@@ -1763,7 +1631,6 @@ mod tests {
         assert_eq!(store.doc_count(), 0);
     }
 
-    /// Records every `embed` call so tests can assert batching and dedup.
     #[derive(Default)]
     struct RecordingEmbedder {
         calls: std::sync::Mutex<Vec<Vec<String>>>,
@@ -1968,20 +1835,16 @@ mod tests {
         assert!(sync.minsync_dir.join("cursor.json").exists());
     }
 
-    // ---- issue #71: batched writes, checkpoints, crash resume -------------
-
     use crate::vectorstore::{Document, DocumentUpdate, QueryHit};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// What [`SpyStore`] asks after every write: does a sparse query for `query` still find a row of `path`?
     struct SparseProbe {
         model: &'static str,
         query: crate::sparse::SparseVector,
         path: &'static str,
     }
 
-    /// Wraps [`InMemoryStore`] to count write calls and inject a crash.
     #[derive(Default)]
     struct SpyStore {
         inner: InMemoryStore,
@@ -1991,14 +1854,10 @@ mod tests {
         delete_calls: usize,
         existing_ids_calls: AtomicUsize,
         checkpoints: usize,
-        /// Fail every write of new rows once this many have succeeded.
         fail_upserts_after: Option<usize>,
-        /// Fail any insert that carries a row for this path.
         poison_path: Option<String>,
-        /// Asks `query_sparse` after every write and records, per write, whether `probe.path` answered.
         probe: Option<SparseProbe>,
         probe_log: Vec<(&'static str, bool)>,
-        /// Make every `set_sparse` fail, as an encoder-side crash after the dense rows were written.
         fail_set_sparse: bool,
     }
 
@@ -2138,7 +1997,6 @@ mod tests {
         }
     }
 
-    /// [`MockEmbedder`] that also counts how many texts it was asked to embed.
     struct CountingEmbedder {
         texts: Arc<AtomicUsize>,
     }
@@ -2233,7 +2091,6 @@ mod tests {
         config.save(&path).expect("save config");
     }
 
-    /// Store write calls of an initial sync over `files` files (all new).
     async fn initial_sync_calls(files: usize) -> (SpyStore, SyncResult) {
         let (dir, sync, chunker, embedder, _store) = fixture();
         write_numbered_files(&dir, files);
@@ -2252,8 +2109,6 @@ mod tests {
         write_numbered_files(&dir, 6);
         init_sync(&sync);
 
-        // Model a crash after the old code saved a partial cursor but before
-        // it replaced init's full baseline manifest.
         let manifest_path = sync.minsync_dir.join("manifest.json");
         let manifest = Manifest::load(&manifest_path).expect("load init manifest");
         let mut partial_manifest = manifest.clone();
@@ -2382,7 +2237,6 @@ mod tests {
             .await
             .expect("sync");
 
-        // groups of 3, 3, 1: a batch of 4 is cut at each checkpoint boundary
         assert_eq!(store.insert_calls, 3);
         assert_eq!(store.checkpoints, 2);
     }
@@ -2418,9 +2272,6 @@ mod tests {
         );
     }
 
-    /// The store commit of batch 3 succeeds, then the process dies before
-    /// the journal append (the at-least-once window): the batch is redone,
-    /// and because the commit is idempotent nothing is duplicated.
     #[tokio::test]
     async fn test_crash_between_store_commit_and_journal_append_is_repaired_by_the_retry() {
         let (dir, sync, chunker, _embedder, _store) = fixture();
@@ -2503,7 +2354,6 @@ mod tests {
         );
     }
 
-    /// Run an initial sync that crashes on the 4th file's upsert.
     async fn crash_initial_sync(
         dir: &TempDir,
         sync: &MinSync,
@@ -2602,8 +2452,6 @@ mod tests {
         assert!(joined.contains("CHANGED"), "{hits:?}");
     }
 
-    /// The `fail_on_call`-th `embed` call (1-based) reports a native deadline
-    /// expiry instead of embedding.
     struct TimeoutOnCall {
         calls: AtomicUsize,
         fail_on_call: usize,
@@ -2724,12 +2572,9 @@ mod tests {
         );
     }
 
-    // ---- issue #78: skip-and-record failing files -------------------------
-
     use crate::chunker::Chunker;
     use crate::types::{Chunk, FileStage};
 
-    /// Fails on any text containing `POISON`, like a parser rejecting a file.
     struct PoisonChunker(ChonkieChunker);
 
     impl Chunker for PoisonChunker {
@@ -2744,7 +2589,6 @@ mod tests {
         }
     }
 
-    /// Fails the whole `embed` call when any text contains `POISON`.
     struct RejectingEmbedder;
 
     #[async_trait::async_trait]
@@ -2856,8 +2700,6 @@ mod tests {
     #[tokio::test]
     async fn test_read_failure_in_index_batch_names_path_and_stage() {
         let (dir, _sync, chunker, embedder, _store) = fixture();
-        // A directory where a file is expected: read_to_string fails with
-        // EISDIR, which is neither InvalidData nor NotFound.
         std::fs::create_dir(dir.path().join("dir.txt")).expect("mkdir");
         std::fs::write(dir.path().join("ok.txt"), MULTI_CHUNK).expect("write");
         let config = Config::default_for("source-1");
@@ -2899,7 +2741,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
         if std::fs::read(&locked).is_ok() {
-            return; // running as root: permissions do not apply
+            return;
         }
         init_sync(&sync);
 
@@ -2915,8 +2757,6 @@ mod tests {
         assert_eq!(first.files_failed[0].stage, FileStage::Read);
         assert!(!first.already_up_to_date);
 
-        // Still unreadable: nothing changed for the indexed files, yet the
-        // failure is reported again rather than silently forgotten.
         let again = sync
             .sync(&chunker, &embedder, &mut store, false, false, false)
             .await
@@ -2953,7 +2793,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000");
         if std::fs::read(&locked).is_ok() {
-            return; // running as root: permissions do not apply
+            return;
         }
 
         let full = sync
@@ -3112,7 +2952,6 @@ mod tests {
         assert!(!sync.minsync_dir.join("cursor.json").exists());
     }
 
-    /// Embeds normally for its first `healthy_calls` calls, then is down.
     struct DiesAfter {
         calls: AtomicUsize,
         healthy_calls: usize,
@@ -3151,9 +2990,6 @@ mod tests {
         assert_eq!(error.exit_code(), 5, "{error}");
         assert!(error.to_string().contains("service unavailable"), "{error}");
         let calls = dying.calls.load(Ordering::SeqCst);
-        // 1 healthy + whole batch + per-file/bisect calls + 3 failing chunks x
-        // `max_retries` (3) attempts each; without the streak every remaining
-        // batch and chunk is retried (well over 30).
         assert!(
             calls <= 14,
             "embedder was hit {calls} times; the run kept going after the outage"
@@ -3206,11 +3042,6 @@ mod tests {
         assert_eq!(result.files_processed, 4);
     }
 
-    // ---- issue #114: a failed chunk counts once toward the systemic streak -
-
-    /// Rejects any `embed` call that contains a chunk with `BADCHUNK`, even
-    /// when the call also carries good chunks (a request-level failure such as
-    /// an over-limit token total). Records every call's size.
     struct RejectsBadChunks {
         calls: std::sync::Mutex<Vec<usize>>,
     }
@@ -3240,7 +3071,6 @@ mod tests {
         }
     }
 
-    /// A file whose first chunk is bad and whose other chunks are fine.
     fn write_file_with_one_bad_chunk(dir: &TempDir, name: &str) {
         std::fs::write(
             dir.path().join(name),
@@ -3259,8 +3089,6 @@ mod tests {
     #[tokio::test]
     async fn test_bad_chunks_in_adjacent_files_do_not_abort_a_healthy_run() {
         let (dir, sync, chunker, _embedder, mut store) = fixture();
-        // Four adjacent bad files, then good ones: with the per-file streak
-        // (limit 3) the run aborts before reaching the good files.
         for name in ["a1.txt", "a2.txt", "a3.txt", "a4.txt"] {
             write_file_with_one_bad_chunk(&dir, name);
         }
@@ -3370,14 +3198,9 @@ mod tests {
         );
     }
 
-    /// Fails every call that carries more than one chunk or a `BADCHUNK`
-    /// chunk, so a lone good chunk succeeds between failures.
     #[tokio::test]
     async fn test_a_good_chunk_between_bad_chunks_resets_the_streak() {
         let (dir, sync, chunker, _embedder, mut store) = fixture();
-        // Each file: one bad chunk then good text. Isolation embeds the good
-        // chunks alone (success) between the bad ones, so the streak never
-        // reaches three even with five bad files.
         for index in 0..5 {
             write_file_with_one_bad_chunk(&dir, &format!("f{index}.txt"));
         }
@@ -3395,8 +3218,6 @@ mod tests {
         assert!(store.all_paths().is_empty());
     }
 
-    /// Encodes a chunk as the term count of its words; rejects chunks that
-    /// contain a configured word. Counts every `encode` call it answers.
     struct CountingSparse {
         model: &'static str,
         reject: Option<&'static str>,
@@ -3580,8 +3401,6 @@ mod tests {
             .await
             .expect("first sync");
 
-        // The same five-letter term and every other word changed: the chunk gets a new id, so its old
-        // row is replaced rather than updated in place.
         std::fs::write(dir.path().join("a.txt"), "alpha epsilon zeta").expect("edit a");
         store.probe = Some(SparseProbe {
             model: "m1",
@@ -3657,14 +3476,11 @@ mod tests {
         std::fs::write(dir.path().join("b.txt"), "delta epsilon zeta").expect("write b");
         sync.init(false, "openai:text-embedding-3-small", "recursive")
             .expect("init");
-        // The BM25 era: a completed sync with no sparse encoder.
         sync.sync(&chunker, &embedder, &mut store, true, false, false)
             .await
             .expect("legacy");
         assert_eq!(cursor_of(&sync).sparse_id, None);
 
-        // Upgrade: same files, now with an encoder, no --full. The dense
-        // embedder must not be called at all.
         let encoder = CountingSparse::new("m1");
         let upgraded = MinSync::new(dir.path().to_path_buf()).with_sparse_encoder(encoder.clone());
         let result = upgraded
@@ -3687,7 +3503,6 @@ mod tests {
         assert!(again.already_up_to_date);
     }
 
-    /// Same identity as `MockEmbedder`, but any call to embed is a bug.
     struct NoDenseCalls;
 
     #[async_trait::async_trait]
@@ -3771,14 +3586,10 @@ mod tests {
         assert_eq!(result.files_failed[0].path, "bad.txt");
         assert_eq!(result.files_failed[0].stage, FileStage::Sparse);
         assert!(result.files_failed[0].error.contains("cannot encode"));
-        // The dense index is complete: a sparse failure must not cost it.
         assert_eq!(store.all_paths(), vec!["bad.txt", "good.txt"]);
-        // Sparse search is refused until a sync finishes the job.
         assert_eq!(cursor_of(&sync).sparse_id, None);
         assert_eq!(store.count_missing_sparse("m1").unwrap(), 1);
 
-        // The encoder recovers: the next sync encodes the leftover row and
-        // only then records the model.
         let healed = CountingSparse::new("m1");
         let healed_sync =
             MinSync::new(dir.path().to_path_buf()).with_sparse_encoder(healed.clone());
@@ -3834,7 +3645,6 @@ mod tests {
             .expect("first");
         assert_eq!(cursor_of(&with_sparse).sparse_id.as_deref(), Some("m1"));
 
-        // A library user (or an old binary) syncs without an encoder and adds a file.
         std::fs::write(dir.path().join("b.txt"), "delta epsilon zeta").expect("write b");
         let dense_only = MinSync::new(dir.path().to_path_buf());
         dense_only
@@ -3842,7 +3652,6 @@ mod tests {
             .await
             .expect("dense-only");
 
-        // b.txt's chunks have no sparse vector, so coverage must not be claimed.
         assert_eq!(cursor_of(&dense_only).sparse_id, None);
     }
 
@@ -3925,7 +3734,6 @@ mod tests {
         dense.sort();
         let mut sparse = encoder.encoded_texts.lock().unwrap().clone();
         sparse.sort();
-        // Normalization trims each file's trailing newline before chunking.
         assert_eq!(
             stored,
             [

@@ -4,25 +4,13 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Error from a single embedding HTTP request, classified for retry.
 #[derive(Debug)]
 pub enum RequestError {
-    /// Transient: network failure, HTTP 429, other HTTP 5xx.
     Retryable(String),
-    /// Permanent: auth/validation 4xx, malformed response — fail fast.
     Fatal(String),
-    /// The request was too big or too slow for the server: HTTP 413, 408,
-    /// 504, or a client-side timeout. Resending the identical batch only
-    /// queues more work behind the stuck one, so [`embed_adaptive`] splits it
-    /// instead. A single input cannot be split: with `retry_alone` it is
-    /// retried like [`RequestError::Retryable`] (timeouts, 504), otherwise it
-    /// fails like [`RequestError::Fatal`] (413).
     TooLarge { message: String, retry_alone: bool },
 }
 
-/// Shared retry policy: exponential backoff with equal jitter, bounded by
-/// `max_delay`. `max_retries` is the number of retries after the first
-/// attempt (total attempts = max_retries + 1).
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
     pub max_retries: usize,
@@ -82,9 +70,6 @@ impl RetryPolicy {
         )))
     }
 
-    /// Backoff before retry number `attempt + 1`: exponential growth from
-    /// `base_delay`, capped at `max_delay`, with equal jitter (between half
-    /// and the full exponential delay).
     pub fn delay_for(&self, attempt: usize) -> Duration {
         let exponent = u32::try_from(attempt.min(16)).unwrap_or(16);
         let exp_delay = self
@@ -95,15 +80,6 @@ impl RetryPolicy {
     }
 }
 
-/// Embed `inputs` through `send`, never resending a batch the server found
-/// too big or too slow.
-///
-/// Batches are cut to at most `limit` inputs. When a request of more than one
-/// input fails with [`RequestError::TooLarge`], `limit` is lowered to half of
-/// that batch (shared with later calls through the atomic) and the batch is
-/// re-cut and sent as smaller requests, without the retry/backoff of
-/// [`RetryPolicy::run`]. Single inputs go through the normal retry policy.
-/// Results keep input order.
 pub async fn embed_adaptive<T, F, Fut>(
     policy: &RetryPolicy,
     limit: &AtomicUsize,
@@ -127,7 +103,6 @@ where
             .run(|| async {
                 match send(piece.clone()).await {
                     Ok(vectors) => Ok(Sent::Done(vectors)),
-                    // Leaves the retry loop at once; the split is handled below.
                     Err(RequestError::TooLarge { message, .. }) if piece.len() > 1 => {
                         Ok(Sent::TooLarge(message))
                     }
@@ -153,16 +128,11 @@ where
     Ok(embeddings)
 }
 
-/// Result of sending one piece of an adaptive batch.
 enum Sent<T> {
     Done(Vec<T>),
-    /// A multi-input request the server found too big or too slow.
     TooLarge(String),
 }
 
-/// Classify an HTTP error status: 429 and 5xx are retryable, 413/408/504
-/// mean the batch was too big or too slow ([`RequestError::TooLarge`]), other
-/// non-success statuses (auth, validation) are fatal.
 pub fn classify_status(status: reqwest::StatusCode, provider: &str, body: &str) -> RequestError {
     let message = format!("{provider} API error {status}: {body}");
     if is_context_length_error(body) {
@@ -197,9 +167,6 @@ fn is_context_length_error(body: &str) -> bool {
         || body.contains("must have less than")
 }
 
-/// Classify a request transport error: a client-side timeout means the
-/// batch was too slow ([`RequestError::TooLarge`]); other connection
-/// failures are retryable.
 pub fn classify_send_error(error: &reqwest::Error, provider: &str) -> RequestError {
     let message = format!("{provider} request failed: {error}");
     if error.is_timeout() {
@@ -212,8 +179,6 @@ pub fn classify_send_error(error: &reqwest::Error, provider: &str) -> RequestErr
     }
 }
 
-/// Pseudo-random fraction in [0, 1) derived from the wall clock via
-/// splitmix64 — enough spread for backoff jitter without a rand dependency.
 fn jitter_fraction() -> f64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -435,7 +400,6 @@ mod tests {
                 ..
             }
         ));
-        // Other 5xx stay plain retryable.
         assert!(matches!(
             classify_status(reqwest::StatusCode::BAD_GATEWAY, "TEI", "x"),
             RequestError::Retryable(_)
@@ -470,8 +434,6 @@ mod tests {
 
         assert_eq!(out, (0..6).map(|v| vec![v as f32]).collect::<Vec<_>>());
         let sizes = sizes.into_inner().unwrap();
-        // One attempt per oversized size, never the same multi-input size twice
-        // in a row for the same data.
         assert_eq!(sizes.iter().filter(|&&size| size == 6).count(), 1);
         assert_eq!(limit.load(Ordering::Relaxed), 1);
     }

@@ -15,9 +15,6 @@ pub trait Chunker: Send + Sync {
 use crate::config::Config;
 use crate::error::MinSyncError;
 
-/// Construct a [`Chunker`] implementation from the chunker id in `config`.
-///
-/// Returns [`MinSyncError::Config`] when the id is unknown.
 pub fn create_chunker(config: &Config) -> Result<Box<dyn Chunker>> {
     match config.chunker.id.as_str() {
         "recursive" => Ok(Box::new(recursive::RecursiveChunker::from_config(
@@ -39,8 +36,6 @@ mod factory_tests {
     use super::*;
     use crate::config::Config;
 
-    /// A config for chunker `id` without heading context, so `schema_id` is
-    /// the bare id. The context has its own tests in `heading`.
     fn config_for(id: &str) -> Config {
         let mut config = Config::default_for("12345678-1234-4234-9234-123456789abc");
         config.chunker.id = id.to_string();

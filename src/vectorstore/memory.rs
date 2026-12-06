@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub struct InMemoryStore {
     docs: HashMap<String, Document>,
-    /// Sparse vector per row id, tagged with the model that produced it.
     sparse: HashMap<String, (String, SparseVector)>,
 }
 
@@ -405,7 +404,6 @@ mod sparse_tests {
             .collect();
         assert_eq!(missing, vec!["b"]);
 
-        // Another model sees every row as missing again: switching models re-encodes.
         assert_eq!(store.count_missing_sparse("m2").unwrap(), 2);
     }
 
@@ -466,7 +464,6 @@ mod sparse_tests {
             .unwrap();
         let ranked: Vec<(&str, f32)> = hits.iter().map(|h| (h.doc_id.as_str(), h.score)).collect();
         assert_eq!(ranked, vec![("b", 6.0), ("a", 2.5)]);
-        // Rows from a different model are not comparable and are never scored.
         assert!(store
             .query_sparse("other", &sv(&[(1, 2.0)]), None, 10)
             .unwrap()
@@ -519,7 +516,6 @@ mod sparse_tests {
             .delete_by_filter(&Filter::Eq("path".to_string(), "a.txt".to_string()))
             .unwrap();
         store.upsert(&[doc("a", "a.txt", "ha")]).unwrap();
-        // The reborn row has no sparse vector: it must be encoded again.
         assert_eq!(store.count_missing_sparse("m").unwrap(), 1);
     }
 
@@ -544,8 +540,6 @@ mod sparse_tests {
 
     #[test]
     fn replacing_a_row_through_upsert_keeps_or_drops_its_sparse_vector_with_the_row() {
-        // An upsert replaces the row's content, so the old vector no longer
-        // describes it: it must be encoded again.
         let mut store = InMemoryStore::new();
         store.upsert(&[doc("a", "a.txt", "ha")]).unwrap();
         store

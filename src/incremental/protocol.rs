@@ -1,100 +1,3 @@
-//! The narrow host protocol for a materialization stage: one JSON object per
-//! line on stdin, one JSON response per line on stdout.
-//!
-//! One session is one run. The process holds the stage's state lock from
-//! `open` until `finish` or exit; the OS releases it on any exit, including
-//! `kill -9`, so a dead host or a dead MinSync never wedges the stage. A
-//! session that ends without `finish` leaves the journal behind, and the
-//! next `open` resumes from it.
-//!
-//! ```text
-//! -> {"op":"open","stage":"parse","source_id":"corpus","fingerprint":"parser-1",
-//!     "output_root":"/data/mirror","items":[{"key":"a.pdf","version":"sha256:.."}],
-//!     "unknown":["b.pdf"],"full":false,"verify":"fast","wait":false,
-//!     "retry_fingerprint":"retry-1","retry_failed":false}
-//! <- {"ok":true,"op":"open","run_token":"..","resumed":false,
-//!     "counts":{"process":1,"retry":0,"skip":0,"resumed":0,"delete":0,"preserve":1},
-//!     "decisions":[{"key":"a.pdf","action":"process","version":"sha256:.."}]}
-//! -> {"op":"commit","key":"a.pdf","version":"sha256:..",
-//!     "output":{"path":"a.pdf.md","size":123,"digest":"sha256:.."}}
-//! <- {"ok":true,"op":"commit","key":"a.pdf","output":{"path":"a.pdf.md","size":123,"digest":".."}}
-//! -> {"op":"fail","key":"c.pdf","version":"..","error":"parser crashed",
-//!     "defer":true,"discard_output":false}
-//! -> {"op":"skip","key":"d.pdf","version":"..","reason":"unsupported type"}
-//! -> {"op":"delete","key":"gone.pdf"}
-//! -> {"op":"finish"}
-//! <- {"ok":true,"op":"finish","committed":1,"deleted":0,"failed":0,"pending":0}
-//! ```
-//!
-//! `plan` and `inspect` are read-only and need no open run (they are also
-//! accepted in the middle of one). Neither takes the stage lock, creates
-//! state or writes anything.
-//!
-//! `capabilities` is the same kind of request and answers what this build
-//! supports:
-//!
-//! ```text
-//! -> {"op":"capabilities"}
-//! <- {"ok":true,"op":"capabilities","protocol":2,
-//!     "features":["retry_fingerprint","retry_failed","deferred_failure",
-//!                 "discard_output","deliberate_skip","plan","inspect"],
-//!     "journal_format":3,"snapshot_format":2}
-//! ```
-//!
-//! A host must ask for it before sending the newer fields (`retry_fingerprint`,
-//! `retry_failed`, `defer`, `discard_output`) or ops (`skip`, `plan`,
-//! `inspect`): an older binary parses the known ops with unknown fields
-//! *ignored*, so it would silently hold nothing, discard nothing and retry at
-//! the wrong time. Against an older binary this request itself is refused with
-//! `invalid_request` — that refusal is the marker.
-//!
-//! ```text
-//! -> {"op":"plan","stage":"parse","source_id":"corpus","fingerprint":"parser-1",
-//!     "output_root":"/data/mirror","items":[...],"unknown":["b.pdf"]}
-//! <- {"ok":true,"op":"plan","counts":{...},
-//!     "decisions":[{"key":"a.pdf","action":"skip","version":"sha256:.."},
-//!                  {"key":"c.pdf","action":"skip","version":"sha256:..",
-//!                   "deferred":true,"error":"parser crashed"}]}
-//! -> {"op":"inspect","stage":"parse","source_id":"corpus",
-//!     "output_root":"/data/mirror","verify":"fast"}
-//! <- {"ok":true,"op":"inspect",
-//!     "items":[{"key":"a.pdf","version":"sha256:..","fingerprint":"parser-1",
-//!               "output":{"path":"a.pdf.md","size":123,"digest":"sha256:..",
-//!                         "mtime_ns":"1761300000000000000"},
-//!               "updated_at":"2026-10-24T09:20:00+00:00"}],
-//!     "failed":[{"key":"c.pdf","version":"sha256:..","error":"parser crashed",
-//!                "deferred":true},
-//!               {"key":"e.pdf","version":null,"error":"bad xref",
-//!                "deferred":false}],
-//!     "skipped":[{"key":"d.pdf","version":"sha256:..","reason":"unsupported type",
-//!                 "fingerprint":"parser-1"}],
-//!     "known":[{"key":"a.pdf","version":"sha256:.."},
-//!              {"key":"c.pdf","version":"sha256:.."},
-//!              {"key":"d.pdf","version":"sha256:.."},
-//!              {"key":"e.pdf","version":null}]}
-//! ```
-//!
-//! `known` is the roster of every key the durable snapshot and journal hold —
-//! completions, omissions and failures — whether or not its output still
-//! verifies and whether or not its failure is deferred. A host uses it to
-//! keep the state of roots it cannot currently read, never as a substitute
-//! for a verified output. A `version` of `null` marks a failure recorded
-//! before versions were kept; every other entry carries the source version
-//! the state is at, taken from the failure, then the omission, then the
-//! completion.
-//!
-//! `open` and `plan` return decisions for work to do (`process`, `retry`,
-//! `delete`) and, so the host can tell a held item from an up-to-date one,
-//! for skips that rest on a deferred failure. `plan` additionally returns
-//! every other item's decision, so a host can report staleness; those skips
-//! carry no `deferred`/`error`.
-//!
-//! A refused request is answered with
-//! `{"ok":false,"op":"..","error":{"code":"..","message":".."}}` and the
-//! session goes on. A lock held by another run ends the session
-//! (exit code 3), a clean `finish` exits 0, and input that ends mid-run
-//! exits 1 with the run left resumable.
-
 use super::journal::FORMAT_VERSION;
 use super::plan::SourceItem;
 use super::snapshot::SNAPSHOT_FORMAT;
@@ -127,11 +30,8 @@ struct OpenRequest {
     wait: bool,
     #[serde(default)]
     verify: VerifyMode,
-    /// The host's retry policy identity; a deferred failure is released when
-    /// it changes.
     #[serde(default)]
     retry_fingerprint: Option<String>,
-    /// Retry deferred failures now.
     #[serde(default)]
     retry_failed: bool,
 }
@@ -162,10 +62,8 @@ struct FailRequest {
     fingerprint: Option<String>,
     #[serde(default)]
     error: String,
-    /// Hold the failure instead of retrying it on the next run.
     #[serde(default)]
     defer: bool,
-    /// Throw the item's previous output away with the failure.
     #[serde(default)]
     discard_output: bool,
 }
@@ -190,8 +88,6 @@ struct InspectRequest {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
-    /// Report what this build can do, so a host never silently relies on a
-    /// field or op an older binary would ignore.
     Capabilities,
     Open(OpenRequest),
     Plan(OpenRequest),
@@ -205,14 +101,8 @@ enum Request {
     Finish,
 }
 
-/// Protocol revision this build speaks. A host must ask `capabilities` (and
-/// refuse to run when it is not answered) before sending `retry_fingerprint`,
-/// `retry_failed`, `defer`, `discard_output`, `skip`, `plan` or `inspect`: an
-/// older binary parses `open` and `fail` with unknown fields *ignored*, and
-/// would silently hold nothing, discard nothing and retry at the wrong time.
 pub const PROTOCOL_VERSION: u32 = 2;
 
-/// Capabilities of this build, in the order they were added.
 pub const FEATURES: [&str; 7] = [
     "retry_fingerprint",
     "retry_failed",
@@ -252,8 +142,6 @@ fn decision_json(decision: &super::plan::Decision) -> Value {
         value["version"] = json!(version);
     }
     if let Some(error) = &decision.deferred_error {
-        // The item is not work: it has a held failure and, if it ever had
-        // one, its last good output is still in place.
         value["deferred"] = json!(true);
         value["error"] = json!(error);
     }
@@ -276,9 +164,6 @@ impl Request {
     }
 }
 
-/// The `capabilities` answer: what a host may rely on from this build. A host
-/// that asks and gets `invalid_request` back is talking to an older binary and
-/// must not send the newer fields or ops at all.
 fn capabilities() -> Value {
     json!({
         "ok": true,
@@ -329,7 +214,6 @@ fn open_run(state_dir: &Path, open: OpenRequest) -> Result<(StageRun, Value)> {
     Ok((run, response))
 }
 
-/// Read-only: what a run of the same request would decide.
 fn plan_run(state_dir: &Path, open: OpenRequest) -> Result<Value> {
     let spec = stage_spec(&open);
     let unknown = open.unknown;
@@ -342,7 +226,6 @@ fn plan_run(state_dir: &Path, open: OpenRequest) -> Result<Value> {
     }))
 }
 
-/// Read-only: what the stage durably holds.
 fn inspect_run(state_dir: &Path, request: InspectRequest) -> Result<Value> {
     let inspection = view::inspect(
         state_dir,
@@ -395,9 +278,6 @@ fn inspect_run(state_dir: &Path, request: InspectRequest) -> Result<Value> {
             })
         })
         .collect();
-    // The roster of every key the stage holds, independent of whether its
-    // output verified or its failure is held: a host uses it to keep state it
-    // cannot currently observe, never as a substitute for a verified output.
     let known: Vec<Value> = inspection
         .known
         .iter()
@@ -413,7 +293,6 @@ fn inspect_run(state_dir: &Path, request: InspectRequest) -> Result<Value> {
     }))
 }
 
-/// Answer a request that works on an open run and does not end it.
 fn handle(run: &mut StageRun, request: Request) -> Value {
     let op = request.op();
     match request {
@@ -482,8 +361,6 @@ fn handle(run: &mut StageRun, request: Request) -> Value {
     }
 }
 
-/// Run one session over `input`/`output`, returning the process exit code.
-/// `state_dir` holds the stage's lock, run marker, journal and snapshot.
 pub fn serve(state_dir: &Path, input: impl BufRead, output: &mut impl Write) -> Result<i32> {
     let mut run: Option<StageRun> = None;
 
@@ -501,8 +378,6 @@ pub fn serve(state_dir: &Path, input: impl BufRead, output: &mut impl Write) -> 
             }
         };
 
-        // The read-only requests never touch the stage lock or its state, so
-        // they are answered the same way before, during and after a run.
         if matches!(request, Request::Capabilities) {
             respond(output, &capabilities())?;
             continue;
@@ -631,7 +506,6 @@ mod tests {
         std::fs::write(env.out.join(rel), content).expect("write output");
     }
 
-    /// Feed `requests` as one session and return the responses and exit code.
     fn session(env: &Env, requests: &[Value]) -> (Vec<Value>, i32) {
         let input: String = requests
             .iter()
@@ -700,7 +574,6 @@ mod tests {
             json!({"ok": true, "op": "finish", "committed": 2, "deleted": 0, "failed": 0, "pending": 0})
         );
 
-        // The next session finds nothing to do.
         let (responses, _) = session(
             &env,
             &[
@@ -830,7 +703,6 @@ mod tests {
         );
         let snapshot = std::fs::read(env.state.join(SNAPSHOT_FILE)).expect("snapshot");
 
-        // Read-only requests need no `open`, and leave every file alone.
         let inspect = json!({
             "op": "inspect",
             "stage": "parse",
@@ -969,15 +841,10 @@ mod tests {
         );
     }
 
-    /// `known` is the raw roster of the durable state: a completion whose
-    /// output no longer verifies and a failure recorded before versions were
-    /// kept are both listed, the latter with `null`.
     #[test]
     fn inspect_reports_the_known_roster_including_unverified_and_legacy_failures() {
         let env = env();
         std::fs::create_dir_all(&env.state).expect("state dir");
-        // A format-1 snapshot, as an older build wrote it: no omissions, a
-        // failure without a version, and a completion whose output is gone.
         let legacy = json!({
             "format": 1,
             "source_id": "corpus",
@@ -1047,8 +914,6 @@ mod tests {
         assert_eq!(responses[3]["failed"], 1);
         assert_eq!(responses[3]["pending"], 0, "a held failure is not work");
 
-        // The next run holds the failure, keeps the item out of the work
-        // list, and says why.
         let (responses, _) = session(
             &env,
             &[
@@ -1063,7 +928,6 @@ mod tests {
                     "deferred": true, "error": "bad xref"}])
         );
 
-        // `retry_failed` releases it.
         let mut open = open_request(&env, &[("a", "v1"), ("b", "v1")]);
         open["retry_failed"] = json!(true);
         let (responses, _) = session(&env, &[open, json!({"op": "finish"})]);
@@ -1072,7 +936,6 @@ mod tests {
             json!([{"key": "b", "action": "retry", "version": "v1"}])
         );
 
-        // A deliberate omission is accepted and removes the old output.
         let (responses, code) = session(
             &env,
             &[
@@ -1088,8 +951,6 @@ mod tests {
             "an omission removes the output a completion left behind"
         );
 
-        // inspect reports exactly what the stage now holds: no live output,
-        // the held failure, and the omission.
         let inspect = json!({
             "op": "inspect",
             "stage": "parse",

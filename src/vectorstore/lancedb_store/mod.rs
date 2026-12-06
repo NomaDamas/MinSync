@@ -1,14 +1,3 @@
-//! LanceDB-backed [`VectorStore`].
-//!
-//! Module layout:
-//! - [`schema`]: Arrow schema and Document/QueryHit <-> record-batch conversion
-//! - [`filters`]: [`Filter`] -> LanceDB SQL translation and escaping
-//! - [`index`]: ANN indexing config and maintenance policy
-//! - [`worker`]: command channel and the worker thread's event loop
-//! - [`inner`]: async LanceDB table operations run on the worker
-//! - [`sparse_index`]: the on-disk inverted index beside the table
-//! - this file: the synchronous public store facade
-
 mod bm25_index;
 mod filters;
 mod index;
@@ -38,14 +27,10 @@ const DEFAULT_DIMENSION: usize = 1536;
 const TABLE_NAME: &str = "documents";
 const VECTOR_COLUMN: &str = "vector";
 const DISTANCE_COLUMN: &str = "_distance";
-/// Which model produced the row's sparse vector (null: not encoded yet).
 const SPARSE_MODEL_COLUMN: &str = "sparse_model";
 const SPARSE_INDICES_COLUMN: &str = "sparse_indices";
 const SPARSE_VALUES_COLUMN: &str = "sparse_values";
 
-/// The distance metric used for BOTH index construction and query time. These
-/// must match: an index trained with one metric returns invalid results when
-/// searched with another. Cosine matches the in-memory store's scoring.
 const DISTANCE_TYPE: DistanceType = DistanceType::Cosine;
 
 pub struct LanceDbStore {
@@ -67,10 +52,6 @@ impl LanceDbStore {
         Self::open(path, dimension, indexing, false)
     }
 
-    /// Open the store for read-only queries. Never creates the table or
-    /// applies schema migrations, so it is safe to run concurrently with a
-    /// sync holding the writer lock: Lance versions are immutable snapshots,
-    /// and a query pins the latest version at open time.
     pub fn open_readonly(path: &Path, dimension: usize, indexing: IndexingConfig) -> Result<Self> {
         Self::open(path, dimension, indexing, true)
     }
@@ -151,19 +132,14 @@ impl LanceDbStore {
         self.request(Command::IndexState)
     }
 
-    /// Number of data fragments in the table.
     pub fn fragment_count(&self) -> Result<usize> {
         self.request(Command::FragmentCount)
     }
 
-    /// Whether sparse queries are answered by an inverted index that
-    /// describes the table as it is now.
     pub fn sparse_index_ready(&self) -> Result<bool> {
         self.request(Command::SparseIndexReady)
     }
 
-    /// Whether BM25 queries are answered by an inverted index that
-    /// describes the table as it is now.
     pub fn bm25_index_ready(&self) -> Result<bool> {
         self.request(Command::Bm25IndexReady)
     }
@@ -446,7 +422,6 @@ mod tests {
         assert_eq!(fetched[1].seen_token, "token-2");
     }
 
-    /// Data files on disk: one per commit, plus a full copy for every rewrite.
     fn data_file_count(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir.join(format!("{TABLE_NAME}.lance")).join("data"))
             .expect("read data directory")
@@ -455,9 +430,6 @@ mod tests {
 
     #[test]
     fn test_flush_after_small_syncs_appends_instead_of_rewriting_the_table() {
-        // A sync that adds a few files must not copy the whole table: each copy
-        // stays on disk until the prune window passes, so frequent syncs would
-        // hold many table-sized copies at once.
         let (dir, mut store) = store();
         for i in 0..10 {
             store
@@ -734,9 +706,6 @@ mod tests {
             .expect("upsert doc");
         writer.flush().expect("flush writer");
 
-        // A second, read-only connection must open and query while the writer
-        // connection stays open — this is the `minsync query` during
-        // `minsync sync` scenario.
         let reader = LanceDbStore::open_readonly(dir.path(), 4, IndexingConfig::default())
             .expect("open read-only store alongside writer");
         let hits = reader
@@ -745,8 +714,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "a");
 
-        // Writes committed after the reader opened do not break the reader's
-        // pinned snapshot, even across a compact+prune flush.
         writer
             .upsert(&[doc("b", "b.txt", "token", vec![0.0, 1.0, 0.0, 0.0])])
             .expect("upsert second doc");
@@ -757,7 +724,6 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_id, "a");
 
-        // A freshly opened reader sees the new state.
         drop(reader);
         let reader = LanceDbStore::open_readonly(dir.path(), 4, IndexingConfig::default())
             .expect("reopen read-only store");
@@ -879,9 +845,6 @@ mod tests {
             "ANN index should be built once the threshold is crossed"
         );
 
-        // The nearest vector to doc-0's embedding is doc-0 itself. A Cosine-built
-        // index queried with Cosine must return it first; an L2/Cosine mismatch
-        // would scramble this ranking.
         let target = spread_doc(0).embedding;
         let hits = store.query(&target, None, 1).expect("query");
         assert_eq!(hits.len(), 1);
@@ -1030,7 +993,6 @@ mod tests {
         let names = store.index_names().expect("index names");
         assert!(names.iter().any(|n| n.starts_with("id_")), "{names:?}");
         assert!(names.iter().any(|n| n.starts_with("path_")), "{names:?}");
-        // Idempotent: a second flush must not fail or duplicate them.
         store.flush().expect("second flush");
         assert_eq!(store.index_names().expect("index names").len(), names.len());
     }
@@ -1087,7 +1049,6 @@ mod tests {
         assert_eq!(store.doc_count(), 3);
     }
 
-    /// 40 commits of 10 rows, a checkpoint after each; returns the fragments left.
     fn fragments_after_many_small_commits(indexing: IndexingConfig) -> usize {
         let dir = tempfile::tempdir().expect("create tempdir");
         let mut store =
@@ -1112,13 +1073,10 @@ mod tests {
 
     #[test]
     fn test_compaction_target_keeps_full_fragments_from_being_rewritten() {
-        // Below the target every compaction folds the whole table into one
-        // fragment, so a long sync rewrites everything written so far each time.
         let merged = fragments_after_many_small_commits(IndexingConfig {
             compact_fragment_threshold: 4,
             ..IndexingConfig::default()
         });
-        // With a 100-row target a fragment that has filled up is left alone.
         let kept = fragments_after_many_small_commits(IndexingConfig {
             compact_fragment_threshold: 4,
             compact_target_rows: 100,
@@ -1147,8 +1105,6 @@ mod tests {
 
     #[test]
     fn test_existing_ids_is_not_truncated_for_large_id_lists() {
-        // A silently truncated existence check would make `insert_new`
-        // append duplicates of chunks that are already stored.
         let (_dir, mut store) = store();
         let docs: Vec<_> = (0..1500)
             .map(|i| doc(&format!("id-{i}"), "a.txt", "t", vec![1.0, 0.0, 0.0, 0.0]))
@@ -1219,8 +1175,6 @@ mod tests {
                 doc("b", "b.txt", "t", vec![0.0, 1.0, 0.0, 0.0]),
             ])
             .expect("seed");
-        // Null columns, not just a different model: the SQL predicate must
-        // keep NULL rows in the "missing" set.
         assert_eq!(store.count_missing_sparse("m").expect("count"), 2);
         let rows = store.rows_missing_sparse("m", None, 10).expect("rows");
         assert_eq!(rows.len(), 2);
@@ -1238,7 +1192,6 @@ mod tests {
             .rows_missing_sparse("m", Some(&Filter::Eq("path".into(), "a.txt".into())), 10)
             .expect("scoped rows");
         assert!(scoped.is_empty(), "a.txt is encoded; b.txt is out of scope");
-        // Another model has encoded nothing.
         assert_eq!(store.count_missing_sparse("other").expect("count"), 2);
     }
 
@@ -1326,7 +1279,6 @@ mod tests {
 
     #[test]
     fn test_query_sparse_scores_rows_across_many_batches() {
-        // Enough rows that the scan streams several record batches.
         let (_dir, mut store) = store();
         let docs: Vec<_> = (0..3000)
             .map(|i| doc(&format!("d{i:05}"), "x.txt", "t", vec![1.0, 0.0, 0.0, 0.0]))
@@ -1344,7 +1296,6 @@ mod tests {
             .query_sparse("m", &sv(&[(1, 1.0)]), None, 5)
             .expect("query");
         let ids: Vec<&str> = hits.iter().map(|h| h.doc_id.as_str()).collect();
-        // Score 100 is shared by d00099, d00199, ...; ties go to the smaller id.
         assert_eq!(ids, vec!["d00099", "d00199", "d00299", "d00399", "d00499"]);
         assert!(hits.iter().all(|h| h.score == 100.0));
     }
@@ -1387,7 +1338,6 @@ mod tests {
             .expect("set sparse");
         assert_eq!(store.count_missing_sparse("m").expect("count"), 0);
 
-        // The same id written again is new content as far as sparse goes.
         store
             .upsert(&[doc("a", "a.txt", "t2", vec![1.0, 0.0, 0.0, 0.0])])
             .expect("replace");
@@ -1401,8 +1351,6 @@ mod tests {
 
     #[test]
     fn test_update_keeps_the_sparse_vector() {
-        // A reused chunk (same id) only moves path/heading/token: its text,
-        // and so its sparse vector, are unchanged.
         let (_dir, mut store) = store();
         store
             .upsert(&[doc("a", "old.txt", "t", vec![1.0, 0.0, 0.0, 0.0])])
@@ -1486,8 +1434,6 @@ mod tests {
         assert!(!state.ann_indexed);
     }
 
-    /// A table exactly as the BM25 release wrote it: `lexical_text` column
-    /// and an FTS index on it, no sparse columns.
     fn write_bm25_era_table(path: &std::path::Path, rows: usize) {
         use arrow_array::types::Float32Type;
         use arrow_array::{FixedSizeListArray, RecordBatch, StringArray};
@@ -1574,15 +1520,12 @@ mod tests {
             vec![3.0, 1.0, 0.0, 0.0],
             "dense vector untouched"
         );
-        // Every row reads as not-yet-encoded, so the next sync encodes it.
         assert_eq!(store.count_missing_sparse("m").expect("count"), 5);
-        // The FTS index is gone with its column.
         let indices = store.index_names().expect("indices");
         assert!(
             !indices.iter().any(|name| name.contains("lexical")),
             "FTS index must be dropped, got {indices:?}"
         );
-        // And the table now behaves like any sparse-ready one.
         store
             .set_sparse("m", &[("old3".to_string(), sv(&[(1, 1.0)]))])
             .expect("set sparse on a migrated table");
@@ -1591,7 +1534,6 @@ mod tests {
             .expect("query");
         assert_eq!(hits[0].doc_id, "old3");
         store.flush().expect("flush on a migrated table");
-        // Dense search still answers.
         assert_eq!(
             store.query(&[3.0, 1.0, 0.0, 0.0], None, 1).expect("dense")[0].doc_id,
             "old3"
@@ -1628,7 +1570,6 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("minsync sync"), "{message}");
 
-        // Still a legacy table afterwards: a writer migrates it, not a reader.
         let writer = LanceDbStore::open_or_create(dir.path(), 4).expect("writer migrates");
         assert_eq!(writer.doc_count(), 2);
     }
