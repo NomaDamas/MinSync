@@ -1,5 +1,3 @@
-//! Config loading and saving. The data model lives in [`model`].
-
 mod model;
 
 pub use model::*;
@@ -140,7 +138,6 @@ mod tests {
         assert_eq!(config.sparse.query_prefix.as_deref(), Some("[Q] "));
         assert_eq!(config.sparse.passage_prefix.as_deref(), Some("[D] "));
 
-        // A config written before `[sparse]` existed still loads, with defaults.
         let full = toml::to_string_pretty(&config).unwrap();
         let start = full.find("[sparse]").expect("serialized [sparse] table");
         let end = full[start + 1..]
@@ -192,8 +189,6 @@ mod tests {
         let mut config = Config::default_for("abcdef12-1234-4234-9234-123456789abc");
         config.chunker.options.heading_context = false;
 
-        // Off: the file (and the run fingerprint hashed from it) is what it
-        // was before the option existed.
         config.save(&path).expect("save config");
         assert!(!std::fs::read_to_string(&path)
             .unwrap()
@@ -218,11 +213,6 @@ mod tests {
 
     #[test]
     fn test_configs_from_before_the_new_defaults_keep_chunking_as_they_did() {
-        // `init` used to write `recursive` with no heading context, and leaves
-        // `heading_context` out of the file when it is off. Such a file, with
-        // or without a `[chunker.options]` table, must keep meaning exactly
-        // that: reading the missing key as on would change every chunk id and
-        // embed the whole index again.
         for chunker_table in [
             "[chunker]\nid = \"recursive\"\n",
             "[chunker]\nid = \"recursive\"\n\n[chunker.options]\nmax_chunk_size = 1024\n",
@@ -246,7 +236,6 @@ mod tests {
         let path = dir.path().join("config.toml");
         let config = Config::default_for("abcdef12-1234-4234-9234-123456789abc");
         config.save(&path).expect("save config");
-        // What `minsync init --language ko` wrote before BM25 was replaced.
         let legacy = format!(
             "{}\n[lexical]\nlanguage = \"ko\"\n",
             std::fs::read_to_string(&path).expect("read config")
@@ -334,7 +323,6 @@ strip_frontmatter = true
         assert_eq!(config.embedder.query_prefix.as_deref(), Some("query: "));
         assert_eq!(config.embedder.passage_prefix.as_deref(), Some("passage: "));
         assert_eq!(config.vectorstore.id, "custom_store");
-        // Configs written before max_file_bytes was added keep the safe default.
         assert_eq!(config.sync.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
         assert_eq!(
             config.vectorstore.options["url"].as_str(),

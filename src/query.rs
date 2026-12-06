@@ -8,19 +8,11 @@ use crate::types::QueryResult;
 use crate::vectorstore::{Filter, QueryHit, VectorStore};
 use std::path::Path;
 
-/// Refuse a dense search against vectors another embedder built.
-///
-/// The stored vectors and the query vector must come from the same model;
-/// otherwise every score is meaningless (and, at another width, the store
-/// would answer with its own dimension error instead of the cause). Sparse
-/// search does not use dense vectors and is never refused here. Callers that
-/// open the store themselves run this first, before it can object.
 pub fn ensure_dense_matches(minsync_dir: &Path, config: &Config) -> Result<()> {
     let wanted = crate::embedder_identity::EmbedderIdentity::from_config(config)?;
     refuse_if_changed(minsync_dir, &wanted)
 }
 
-/// The same check against the embedder that will embed the query.
 fn ensure_dense_matches_embedder(
     minsync_dir: &Path,
     config: &Config,
@@ -44,9 +36,6 @@ fn refuse_if_changed(
     }
 }
 
-/// Search the index using a legacy [`QueryMode`] shorthand.
-/// See [`query_with_retrievers`] for arbitrary on/off combinations of
-/// `vector`, `sparse`, and `bm25`.
 #[allow(clippy::too_many_arguments)]
 pub async fn query(
     minsync_dir: &Path,
@@ -71,16 +60,6 @@ pub async fn query(
     .await
 }
 
-/// Search the index with any non-empty subset of `{vector, sparse, bm25}`
-/// toggled on independently.
-///
-/// - When a single retriever is active, results carry its raw score directly.
-/// - When two or more retrievers are active, results are combined via
-///   reciprocal rank fusion (RRF, k=60) and also report every active
-///   retriever's individual `*_rank` and raw `*_score` for downstream LTR
-///   reranking.
-/// - A requested retriever that is unavailable is an error, never a silent
-///   fallback to another retriever.
 #[allow(clippy::too_many_arguments)]
 pub async fn query_with_retrievers(
     minsync_dir: &Path,
@@ -220,13 +199,8 @@ pub async fn query_with_retrievers(
         .collect())
 }
 
-/// Which run the stored rows can be trusted from.
 enum IndexedBy {
-    /// A sync completed; its cursor says what every row was built with.
     Sync(Box<Cursor>),
-    /// The first sync is running or was interrupted. Every batch it commits
-    /// (dense rows and their sparse vectors) is final, so the rows stored so
-    /// far answer queries; files not reached yet are simply not found.
     FirstSync { source_id: String },
 }
 
@@ -253,13 +227,6 @@ impl IndexedBy {
     }
 }
 
-/// Top sparse hits for `text`, or why the index cannot answer a sparse query.
-///
-/// Scores from different models are not comparable, and a row without a
-/// vector from the configured model can never be found, so a cursor whose
-/// `sparse_id` is not the encoder's model means the last sync did not leave
-/// the whole index encoded by it. During a first sync only rows the
-/// configured model encoded match, which are exactly the committed batches.
 async fn sparse_hits(
     index: &IndexedBy,
     encoder: Option<&dyn SparseEncoder>,
@@ -327,11 +294,6 @@ fn fuse_rankings(
     use std::collections::HashMap;
 
     const RRF_K: f32 = 60.0;
-    // Count how many retrieval channels actually returned candidates for this query.
-    // Direct multimodal media rows (`chunk_type` in `image | audio | video`) intentionally store
-    // empty text and empty sparse vectors so filenames cannot skew hybrid search; they are
-    // structurally eligible only in `Channel::Vector`. Without eligible-channel scaling, even
-    // Vector #1 (`1/61`) loses to a mediocre text chunk at Vector #60 + Sparse #60 (`2/120`).
     let active_channels = [
         vector_hits.as_ref().is_some_and(|hits| !hits.is_empty()),
         sparse_hits.as_ref().is_some_and(|hits| !hits.is_empty()),
@@ -466,8 +428,6 @@ mod tests {
         write_query_state_for(dir, source_id, "mock");
     }
 
-    /// A finished index whose dense vectors `model` built (the id the
-    /// embedder passed to `query` reports).
     fn write_query_state_for(dir: &TempDir, source_id: &str, model: &str) {
         let minsync_dir = dir.path().join(".minsync");
         std::fs::create_dir_all(&minsync_dir).expect("create .minsync");
@@ -606,8 +566,6 @@ mod tests {
         );
     }
 
-    /// A first sync that is still running (or was interrupted): config and
-    /// transaction, no cursor yet.
     fn write_initial_sync_state(dir: &TempDir, source_id: &str) {
         let minsync_dir = dir.path().join(".minsync");
         std::fs::create_dir_all(&minsync_dir).expect("create .minsync");
@@ -759,7 +717,6 @@ mod tests {
         assert_eq!(results[0].doc_id, "query");
     }
 
-    /// Encodes a query as the terms named by its words: `t3` is term 3.
     struct FakeSparse(&'static str);
 
     #[async_trait]
@@ -786,8 +743,6 @@ mod tests {
         ))
     }
 
-    /// Rows a, b, c with sparse vectors a:{1}, b:{1,2}, c:{9} and dense
-    /// vectors that rank c first, then b, then a for the query "search text".
     fn sparse_store(source_id: &str) -> InMemoryStore {
         let mut store = InMemoryStore::new();
         store
@@ -880,8 +835,6 @@ mod tests {
         write_query_state(&dir, "source-1");
         let store = sparse_store("source-1");
 
-        // Dense query "search text" = [1,0,0,0]: ranks c, b, a.
-        // Sparse query "t1 t2": ranks b, a.  b is in both near the top.
         let results = query(
             &dir.path().join(".minsync"),
             "search text",
@@ -907,7 +860,6 @@ mod tests {
         assert!(results.windows(2).all(|w| w[0].score >= w[1].score));
     }
 
-    /// Maps the dense query text onto fixed sparse terms.
     struct TextToTerms;
 
     #[async_trait]
@@ -972,7 +924,6 @@ mod tests {
         );
         assert!(message.contains("minsync sync"), "{message}");
 
-        // A cursor with no sparse model at all (a BM25-era index).
         let minsync_dir = dir.path().join(".minsync");
         let mut cursor = Cursor::load(&minsync_dir.join("cursor.json")).unwrap();
         cursor.sparse_id = None;
@@ -1041,7 +992,6 @@ mod tests {
         let config = Config::load(&minsync_dir.join("config.toml")).unwrap();
         let mut cursor = Cursor::load(&minsync_dir.join("cursor.json")).unwrap();
         cursor.embedder = None;
-        // Written by an older minsync, with the provider prefix kept.
         cursor.embedder_id = format!("native:{}", cursor.embedder_id);
         cursor.save(&minsync_dir.join("cursor.json")).unwrap();
         ensure_dense_matches(&minsync_dir, &config).expect("same model, prefix ignored");
@@ -1160,7 +1110,6 @@ mod tests {
 
         let encoder = FakeSparse("fake/sparse");
 
-        // 1. Pure BM25 mode: no dense or sparse needed.
         let bm25 = query(
             &minsync_dir,
             "t1 t2",
@@ -1180,7 +1129,6 @@ mod tests {
         assert!(bm25[0].vector_rank.is_none());
         assert!(bm25[0].sparse_rank.is_none());
 
-        // 2. vector + bm25: no sparse encoder needed.
         let vb = query_with_retrievers(
             &minsync_dir,
             "t1 t2",
@@ -1205,7 +1153,6 @@ mod tests {
             .iter()
             .any(|r| r.vector_rank.is_some() && r.bm25_rank.is_some()));
 
-        // 3. sparse + bm25: no dense embedder needed.
         let sb = query_with_retrievers(
             &minsync_dir,
             "t1 t2",
@@ -1230,7 +1177,6 @@ mod tests {
             .iter()
             .any(|r| r.sparse_rank.is_some() && r.bm25_rank.is_some()));
 
-        // 4. vector + sparse + bm25: full LTR multi-feature payload!
         let all = query_with_retrievers(
             &minsync_dir,
             "t1 t2",
@@ -1258,7 +1204,6 @@ mod tests {
         assert!(both_hit.vector_score.is_some());
         assert!(both_hit.sparse_score.is_some());
         assert!(both_hit.bm25_score.is_some());
-        // RRF score equals sum of 1/(60+rank) across the three channels.
         let expected_rrf = 1.0 / (60.0 + both_hit.vector_rank.unwrap() as f32)
             + 1.0 / (60.0 + both_hit.sparse_rank.unwrap() as f32)
             + 1.0 / (60.0 + both_hit.bm25_rank.unwrap() as f32);
@@ -1287,7 +1232,6 @@ mod tests {
 
     #[test]
     fn fuse_rankings_normalizes_single_channel_image_hits_in_2channel_hybrid() {
-        // Rank #1 visual match vs 60 mediocre text hits present in both vector and sparse.
         let mut vector_hits = vec![make_hit("passport_img", "image", 0.92)];
         let mut sparse_hits = Vec::new();
         for i in 1..=60 {
@@ -1306,7 +1250,6 @@ mod tests {
         assert_eq!(fused[0].vector_rank, Some(1));
         assert_eq!(fused[0].sparse_rank, None);
 
-        // Text chunk RRF scores remain exact unscaled sums across both channels.
         let txt1 = fused
             .iter()
             .find(|h| h.hit.doc_id == "txt_01")
@@ -1365,7 +1308,6 @@ mod tests {
             make_hit("txt_1", "text", 0.95),
             make_hit("img_2", "image", 0.80),
         ];
-        // Sparse returned no hits (empty vec) -> only 1 active channel contributed.
         let fused = fuse_rankings(Some(vector_hits), Some(Vec::new()), None, 5);
         assert_eq!(fused[0].hit.doc_id, "txt_1");
         assert_eq!(fused[1].hit.doc_id, "img_2");
@@ -1380,7 +1322,6 @@ mod tests {
         let minsync_dir = dir.path().join(".minsync");
 
         let mut store = InMemoryStore::new();
-        // Image matches query vector [1, 0, 0, 0] ("search text") perfectly, with empty text/sparse.
         let img_doc = Document {
             id: "img_match".to_string(),
             embedding: vec![1.0, 0.0, 0.0, 0.0],
@@ -1393,7 +1334,6 @@ mod tests {
             content_hash: "h-img".to_string(),
             seen_token: "t".to_string(),
         };
-        // Text doc matches query weakly in vector ([0.7, 0.7, 0, 0]) and matches in sparse.
         let txt_doc = Document {
             id: "txt_mid".to_string(),
             embedding: vec![0.7, 0.7, 0.0, 0.0],

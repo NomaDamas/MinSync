@@ -1,6 +1,3 @@
-//! Expected-doc-id sampling: recompute the doc IDs a file should produce and
-//! compare them against the store.
-
 use crate::chunker::Chunker;
 use crate::config::Config;
 use crate::error::{MinSyncError, Result};
@@ -77,7 +74,6 @@ pub(super) fn expected_doc_ids(
     )
 }
 
-/// The doc ids of an audio or video file's windows, as `sync` would make them.
 fn expected_media_doc_ids(
     root: &Path,
     path: &str,

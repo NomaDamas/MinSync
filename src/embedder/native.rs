@@ -1,8 +1,3 @@
-//! The `native:` dense embedder. All inference (device and dtype selection,
-//! batching, the per-batch deadline, the models themselves) is
-//! [`inl_text::TextEmbedder`] from `im-not-llm`; this module only maps
-//! `[embedder]` settings onto its options and its answers onto [`Embedder`].
-
 use crate::config::EmbedderConfig;
 use crate::embedder::Embedder;
 use crate::error::{MinSyncError, Result};
@@ -16,22 +11,16 @@ use std::sync::Arc;
 
 pub(crate) const DEFAULT_MAX_LENGTH: usize = 2048;
 
-/// What a host needs to record which embedding space the vectors belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeIdentity {
-    /// The embedder id as written in `config.toml`, e.g.
-    /// `native:Qwen/Qwen3-Embedding-0.6B`.
     pub id: String,
     pub dimension: usize,
-    /// Resolved precision: `f32`, `f16` or `bf16`.
     pub dtype: &'static str,
-    /// Resolved device: `cpu`, `metal`, `cuda` or `ane`.
     pub device: &'static str,
     pub max_length: usize,
 }
 
 impl NativeIdentity {
-    /// The identity of `model` as the engine that loaded it reports itself.
     pub fn of(model: &str, info: &EngineInfo) -> Self {
         Self {
             id: format!("native:{model}"),
@@ -64,7 +53,6 @@ impl From<inl_text::TextIdentity> for NativeIdentity {
     }
 }
 
-/// The model of a `native:<model>` id (the prefix is optional).
 pub(crate) fn parse_native_model_id(id: &str) -> Result<&str> {
     let model = id.strip_prefix("native:").unwrap_or(id);
     if model.is_empty() {
@@ -75,16 +63,10 @@ pub(crate) fn parse_native_model_id(id: &str) -> Result<&str> {
     Ok(model)
 }
 
-/// Where model files are cached: the configured `model_cache_dir`, else
-/// im-not-llm's `INL_CACHE_DIR`, else `<cache root>/models`
-/// (`~/.cache/im-not-llm/models`). The directory is the one `inl serve`
-/// uses, so MinSync and the daemon share a single weight cache. `HF_HOME`,
-/// when set, still wins inside the hub client, as it always has.
 pub(crate) fn model_cache_dir(configured: Option<&str>) -> PathBuf {
     inl_core::device::model_cache_dir(configured.map(std::path::Path::new))
 }
 
-/// The engine options `settings` describes.
 pub fn text_options(settings: &EmbedderConfig) -> Result<TextOptions> {
     let defaults = TextOptions::default();
     Ok(TextOptions {
@@ -106,7 +88,6 @@ pub fn text_options(settings: &EmbedderConfig) -> Result<TextOptions> {
     })
 }
 
-/// Options of an Apple Neural Engine package for `model`.
 #[cfg(target_os = "macos")]
 pub(crate) fn ane_options(
     model: &str,
@@ -119,8 +100,6 @@ pub(crate) fn ane_options(
         id: model.to_string(),
         cache_dir: Some(cache_dir),
         max_length,
-        // An explicit deadline wins; otherwise a Neural Engine call gets at
-        // least the engine's own default, as a CPU pass does on the candle path.
         timeout_seconds: per_batch_timeout_seconds
             .unwrap_or_else(|| timeout_seconds.max(inl_ane::DEFAULT_TIMEOUT_SECONDS)),
     }
@@ -183,9 +162,6 @@ impl NativeEmbedder {
         })
     }
 
-    /// The embedding space this embedder produces. Loads the model if it is
-    /// not resident, because the device, dtype and dimension are only known
-    /// once it is.
     pub async fn identity(&self) -> Result<NativeIdentity> {
         Ok(NativeIdentity::of(
             &self.model_id,
@@ -193,8 +169,6 @@ impl NativeEmbedder {
         ))
     }
 
-    /// The engine, for a server that drives it directly. It embeds exactly
-    /// the text it is given: the server applies the prefixes.
     pub fn into_engine(self) -> Arc<dyn DenseEngine> {
         self.engine
     }
@@ -214,9 +188,6 @@ impl Embedder for NativeEmbedder {
     }
 
     async fn count_truncated(&self, texts: &[String]) -> Result<usize> {
-        // No text reaches the context in tokens without reaching it in bytes
-        // (byte-level and sentencepiece vocabularies emit at most one token
-        // per byte), so only the long ones are tokenized.
         let candidates: Vec<String> = texts
             .iter()
             .filter(|text| text.len() >= self.max_length)
@@ -343,12 +314,8 @@ mod tests {
         assert!(NativeEmbedder::from_config(&settings).is_err());
     }
 
-    /// The cache directory is `model_cache_dir`, then im-not-llm's
-    /// `INL_CACHE_DIR`, then `<inl cache root>/models`: the same precedence
-    /// `inl serve` uses, so MinSync and the daemon share one weight cache.
     #[test]
     fn cache_dir_precedence_is_config_then_inl_env_then_default() {
-        // One test owns the env var: tests in a binary share the process.
         let saved = std::env::var_os(inl_core::device::CACHE_DIR_ENV);
         std::env::set_var(inl_core::device::CACHE_DIR_ENV, "/from/env");
         assert_eq!(model_cache_dir(Some("/cfg")), PathBuf::from("/cfg"));
@@ -365,17 +332,6 @@ mod tests {
     }
 }
 
-/// Which engine runs a `native:` model.
-///
-/// The Apple Neural Engine (`inl-ane`) holds a model in a fraction of the
-/// memory of the GPU path (measured on `inl serve`: KURE-Sparse-nano 354 MB vs
-/// 1262 MB, EmbeddingGemma 2 233 MB vs 1995 MB, Qwen3 184 MB vs 2907 MB) at the
-/// cost of fp16 graphs and a one-time compile of the Core ML package (minutes
-/// for the dense models). So the sparse (SPLADE) encoder uses it by default on
-/// Apple silicon, while a dense embedder uses it only when asked for with
-/// `device = "ane"`: the default embedder must not start with a multi-minute
-/// compile or change the vectors of existing indexes. `device = "metal"` /
-/// `"cpu"` / `"cuda"` or a dtype other than `f16` keeps the candle path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Candle,
@@ -392,9 +348,6 @@ fn has_exported_onnx_graph(model: &str) -> bool {
             .any(|name| dir.join(name).is_file())
 }
 
-/// The engine `model` runs on, as `sparse` or dense, for these settings; an
-/// error when `device = "ane"` or `device = "ort"` / `"directml"` was asked for
-/// but cannot be honoured.
 pub fn resolve_backend(
     model: &str,
     sparse: bool,
@@ -496,8 +449,6 @@ mod backend_tests {
         assert_eq!(pick(KURE, true, None, None), ane_if_apple);
         assert_eq!(pick(KURE, true, Some("auto"), Some("auto")), ane_if_apple);
         assert_eq!(pick(KURE, true, None, Some("f16")), ane_if_apple);
-        // A dense embedder is opt-in: the default one must not begin with a
-        // minutes-long Core ML compile nor change an existing index's vectors.
         assert_eq!(pick(QWEN, false, None, None), Backend::Candle);
         assert_eq!(pick(QWEN, false, None, Some("f16")), Backend::Candle);
         assert_eq!(pick(GEMMA, false, None, None), Backend::Candle);
@@ -516,10 +467,8 @@ mod backend_tests {
     #[test]
     fn a_model_without_a_package_or_of_the_other_kind_stays_on_candle() {
         assert_eq!(pick("org/unknown", false, None, None), Backend::Candle);
-        // A dense id is never a sparse package, and vice versa.
         assert_eq!(pick(QWEN, true, None, None), Backend::Candle);
         assert_eq!(pick(KURE, false, None, None), Backend::Candle);
-        // A local checkpoint directory is not a known package either.
         assert_eq!(pick("/tmp/some/dir", true, None, None), Backend::Candle);
     }
 
@@ -554,12 +503,10 @@ mod backend_tests {
             pick("/tmp/local-onnx", true, Some("ort"), Some("int8")),
             Backend::Ort
         );
-        // Dense models do not run on the ORT sparse backend.
         for dev in ["ort", "directml"] {
             let error = resolve_backend(QWEN, false, Some(dev), None).unwrap_err();
             assert!(matches!(error, MinSyncError::Config(_)), "{dev}: {error:?}");
         }
-        // Fallback: explicit cpu/metal/cuda or non-ONNX local dir stays on Candle.
         assert_eq!(pick(KURE, true, Some("cpu"), None), Backend::Candle);
         assert_eq!(pick("/tmp/no-onnx-here", true, None, None), Backend::Candle);
     }

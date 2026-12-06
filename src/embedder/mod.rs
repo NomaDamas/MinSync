@@ -10,23 +10,18 @@ use crate::config::Config;
 use crate::error::{MinSyncError, Result};
 use async_trait::async_trait;
 
-/// Raw encoded bytes of one image file (PNG, JPEG, WebP) handed to a multimodal
-/// embedder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageInput {
     pub bytes: Vec<u8>,
     pub mime: Option<String>,
 }
 
-/// What a [`MediaInput`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaKind {
     Audio,
     Video,
 }
 
-/// One window of an audio or video file, already cut: a short WAV or MP4 that the multimodal
-/// embedder reads as one input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaInput {
     pub kind: MediaKind,
@@ -40,14 +35,10 @@ pub trait Embedder: Send + Sync {
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 
-    /// True when this embedder maps raw image bytes directly into the same
-    /// dense vector space as text (e.g. `native-multimodal:google/embeddinggemma-2`).
     fn supports_images(&self) -> bool {
         false
     }
 
-    /// Embed raw encoded images (PNG, JPEG, WebP) into the shared dense vector
-    /// space. Default rejects calls when [`Embedder::supports_images`] is false.
     async fn embed_images(&self, _images: &[ImageInput]) -> Result<Vec<Vec<f32>>> {
         Err(MinSyncError::Embedding(format!(
             "embedder `{}` does not support direct image embeddings",
@@ -55,14 +46,10 @@ pub trait Embedder: Send + Sync {
         )))
     }
 
-    /// True when this embedder maps windows of audio and video into the same dense vector space
-    /// as text (`native-multimodal:google/embeddinggemma-2` with the audio and video towers).
     fn supports_media(&self, _kind: MediaKind) -> bool {
         false
     }
 
-    /// Embed windows of audio or video. Default rejects calls when [`Embedder::supports_media`]
-    /// is false for the kind.
     async fn embed_media(&self, _media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
         Err(MinSyncError::Embedding(format!(
             "embedder `{}` does not support audio or video embeddings",
@@ -78,16 +65,10 @@ pub trait Embedder: Send + Sync {
         None
     }
 
-    /// True for the reserved `none` embedder of a sparse-only workspace. Sync
-    /// then stores a placeholder vector instead of calling [`Embedder::embed`],
-    /// and `check` has no dense model to probe.
     fn is_sparse_only(&self) -> bool {
         false
     }
 
-    /// True when re-running the same input on this embedder is guaranteed to
-    /// produce the same output (in-process inference on a fixed device). A
-    /// retry of an identical single-chunk request can then never help.
     fn is_deterministic(&self) -> bool {
         false
     }
@@ -105,10 +86,6 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-/// Defers provider construction until an embedding request is made.
-///
-/// Watch mode uses this only with `--watch-on-sync-error`, allowing the
-/// watcher to remain alive while credentials or a local backend recover.
 pub struct DeferredEmbedder {
     config: Config,
 }
@@ -119,9 +96,6 @@ impl DeferredEmbedder {
     }
 }
 
-/// The `none` embedder: sparse-only workspaces have no dense model. Sync and
-/// check bypass it via [`Embedder::is_sparse_only`]; any other use (vector or
-/// hybrid queries) fails with a pointer to `--mode sparse`.
 pub struct SparseOnlyEmbedder;
 
 #[async_trait]
@@ -186,9 +160,6 @@ impl Embedder for DeferredEmbedder {
     }
 }
 
-/// Context length, in tokens, of the dense embedder `config` describes, as
-/// [`create_embedder`] would build it. `None` for a sparse-only workspace or
-/// an id without a known provider prefix.
 pub fn dense_max_length(config: &Config) -> Option<usize> {
     let settings = &config.embedder;
     let id = settings.id.as_str();
@@ -209,9 +180,6 @@ pub fn dense_max_length(config: &Config) -> Option<usize> {
     }
 }
 
-/// Construct an [`Embedder`] implementation from the embedder id in `config`.
-///
-/// Returns [`MinSyncError::Config`] when the id has no known provider prefix.
 pub fn create_embedder(config: &Config) -> Result<Box<dyn Embedder>> {
     let settings = &config.embedder;
     let id = settings.id.as_str();

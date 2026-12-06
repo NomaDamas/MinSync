@@ -1,9 +1,3 @@
-//! Index consistency verification.
-//!
-//! Module layout: [`status`](mod@status) reports sync state, [`health`]
-//! checks the environment, [`sampling`] recomputes expected doc IDs, and
-//! this file orchestrates `minsync verify` (basic checks + stale repair).
-
 mod health;
 mod sampling;
 mod status;
@@ -56,8 +50,6 @@ pub async fn verify(
             .is_some_and(|active_cursor| active_cursor.chunk_schema_id == chunker.schema_id()),
     );
 
-    // Paths the scan could not inspect are unknown, never stale: carrying
-    // them keeps `--fix` from deleting their chunks (issue #79).
     let stored_manifest = Manifest::load(&minsync_dir.join("manifest.json")).ok();
     let (manifest, _, unknown_paths) = Manifest::scan_keeping_unknown_with_max_file_bytes(
         root,
@@ -150,8 +142,6 @@ fn texts_differ_substantially(left: &str, right: &str) -> bool {
     union == 0 || left_terms.intersection(&right_terms).count() * 2 < union
 }
 
-/// Paths present in the store but absent from the manifest (deleted or
-/// newly ignored files whose chunks were never swept).
 fn find_stale_paths(manifest: &Manifest, store: &dyn VectorStore) -> Vec<String> {
     let manifest_paths: HashSet<_> = manifest.files.keys().cloned().collect();
     store
@@ -161,8 +151,6 @@ fn find_stale_paths(manifest: &Manifest, store: &dyn VectorStore) -> Vec<String>
         .collect()
 }
 
-/// Delete all chunks for the given stale paths. Returns true when anything
-/// was actually deleted (and flushed).
 fn repair_stale_paths(
     store: &mut dyn VectorStore,
     config: &Config,

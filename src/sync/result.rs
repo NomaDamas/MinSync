@@ -1,5 +1,3 @@
-//! Result accounting helpers for sync runs.
-
 use crate::manifest::FileChange;
 use crate::types::SyncResult;
 

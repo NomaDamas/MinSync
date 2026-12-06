@@ -1,22 +1,3 @@
-//! Rebuilding every dense vector with a different embedder.
-//!
-//! A vector store holds vectors of one model. Switching the configured
-//! embedder therefore means writing a *new* store, and the old one keeps
-//! serving until the new one is complete:
-//!
-//! 1. the stored chunks are read page by page (text, headings, hashes and the
-//!    sparse vectors; no file is re-read, nothing is re-chunked or re-encoded);
-//! 2. each page is embedded with the configured embedder and written to a
-//!    staging store next to the live one, along with its sparse vectors;
-//! 3. when every row is across, the staging store replaces the live one in a
-//!    single rename and the cursor records the new embedder.
-//!
-//! Progress lives in the staging store itself: a page is committed once its
-//! rows are there, so a rebuild that was killed resumes at the last id it
-//! wrote. A marker file names the embedder the staging store is being built
-//! for, so a rebuild toward a different embedder starts over instead of
-//! continuing into vectors of another model.
-
 use crate::config::Config;
 use crate::embedder::{Embedder, ImageInput};
 use crate::embedder_identity::EmbedderIdentity;
@@ -27,29 +8,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Chunks read, embedded and written per step.
 const PAGE: usize = 256;
 
-/// Marker file in `.minsync/`: a rebuild is in progress.
 pub(crate) const MARKER_FILE: &str = "reembed.json";
 
-/// What an interrupted rebuild needs to continue.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Marker {
-    /// The embedder the staging store is being filled for.
     pub target: EmbedderIdentity,
-    /// Directory of the staging store, relative to `.minsync/`.
     pub staging: String,
 }
 
-/// Outcome of one rebuild.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Reembedded {
-    /// Chunks embedded with the new embedder in this run.
     pub embedded: usize,
-    /// Chunks the run found already across from an earlier, interrupted one.
     pub resumed: usize,
-    /// Texts the embedder was called with in this run (identical chunks embed once).
     pub texts: usize,
     pub api_calls: usize,
 }
@@ -71,16 +43,8 @@ fn save_marker(minsync_dir: &Path, marker: &Marker) -> Result<()> {
     Ok(())
 }
 
-/// Text the probe embeds: short, and ordinary enough for any model.
 const PROBE_TEXT: &str = "minsync embedder probe";
 
-/// Embed one short text with the configured embedder and check that what comes
-/// back is what the rest of the rebuild will assume: finite numbers, and the
-/// width `[vectorstore.options] dimension` promises. Run before a staging
-/// store exists, so a wrong dimension, an unloadable model or an unreachable
-/// endpoint costs one request instead of the first page of a rebuild.
-///
-/// A sparse-only target stores a placeholder and has no model to probe.
 pub(crate) async fn probe(config: &Config, embedder: &dyn Embedder) -> Result<EmbedderIdentity> {
     let identity = EmbedderIdentity::of(config, embedder)?;
     if config.is_sparse_only() {
@@ -121,10 +85,6 @@ pub(crate) async fn probe(config: &Config, embedder: &dyn Embedder) -> Result<Em
     Ok(identity)
 }
 
-/// Rebuild the live store at `live` with `embedder`.
-///
-/// `make_store` opens a store at a path with the *target* dimension.
-/// `on_page` is told how many chunks each committed page held.
 pub(crate) async fn rebuild(
     minsync_dir: &Path,
     config: &Config,
@@ -142,8 +102,6 @@ pub(crate) async fn rebuild(
         staging: staging_name,
     };
 
-    // A leftover staging store only counts when it was started for this same
-    // target; anything else is vectors of some other model.
     let resuming = load_marker(minsync_dir).as_ref() == Some(&marker) && staging.exists();
     if !resuming {
         if staging.exists() {
@@ -156,7 +114,6 @@ pub(crate) async fn rebuild(
     let mut outcome = Reembedded::default();
     let mut after: Option<String> = None;
     if resuming {
-        // Everything at or before the staging store's last id is across.
         after = last_id(staging_store.as_ref())?;
     }
     loop {
@@ -188,7 +145,6 @@ pub(crate) async fn rebuild(
     Ok((outcome, target))
 }
 
-/// Swap the finished staging store in for the live one.
 pub(crate) fn swap_in(minsync_dir: &Path, live: &Path) -> Result<()> {
     let marker = load_marker(minsync_dir)
         .ok_or_else(|| MinSyncError::Other("no embedder rebuild is in progress".to_string()))?;
@@ -207,7 +163,6 @@ pub(crate) fn swap_in(minsync_dir: &Path, live: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The rebuild is complete and the cursor says so: forget it.
 pub(crate) fn finish(minsync_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(minsync_dir));
 }
@@ -219,8 +174,6 @@ fn relative_name(minsync_dir: &Path, live: &Path) -> Result<String> {
         .map_err(|_| MinSyncError::Other("store is outside .minsync/".to_string()))
 }
 
-/// Rows the staging store of an interrupted rebuild toward `target` already
-/// holds, or `None` when there is no such rebuild to continue.
 pub(crate) fn staged_rows(
     minsync_dir: &Path,
     target: &EmbedderIdentity,
@@ -237,7 +190,6 @@ pub(crate) fn staged_rows(
 }
 
 fn last_id(store: &dyn VectorStore) -> Result<Option<String>> {
-    // Walk the staging store with the same keyset paging the source uses.
     let mut last = None;
     loop {
         let page = store.scan_chunks(last.as_deref(), 4096)?;
@@ -248,7 +200,6 @@ fn last_id(store: &dyn VectorStore) -> Result<Option<String>> {
     }
 }
 
-/// One embedding per chunk of `page`; identical texts/images are embedded once.
 async fn embed_page(
     root: &Path,
     config: &Config,
@@ -257,7 +208,6 @@ async fn embed_page(
     outcome: &mut Reembedded,
 ) -> Result<Vec<Vec<f32>>> {
     if embedder.is_sparse_only() {
-        // The vector column is a required placeholder, as the indexer writes it.
         return Ok(page
             .iter()
             .map(|_| vec![0.0; crate::config::SPARSE_ONLY_DIMENSION])
@@ -276,7 +226,6 @@ async fn embed_page(
     let mut media_windows: Vec<(std::path::PathBuf, crate::media::MediaWindow)> = Vec::new();
     let mut slots: Vec<Slot> = Vec::with_capacity(page.len());
     for chunk in page {
-        // An audio or video window: its file and span are in the row's path and heading.
         if let Some(kind) = crate::media::kind_for_chunk_type(&chunk.doc.chunk_type) {
             if embedder.supports_media(kind) {
                 if let Some(&idx) = media_index_of.get(chunk.doc.content_hash.as_str()) {
@@ -319,7 +268,6 @@ async fn embed_page(
             } else if let Err(ReadTextError::TooLarge { .. }) =
                 read_bytes_file(&root.join(&chunk.doc.path), config.sync.max_file_bytes)
             {
-                // Fall back to text embedding of path when image is oversized.
             }
         }
         let idx = *text_index_of
@@ -363,7 +311,6 @@ async fn embed_page(
         vectors
     };
 
-    // Windows are cut and embedded a few at a time, as the indexer does.
     let mut media_vectors: Vec<Vec<f32>> = Vec::with_capacity(media_windows.len());
     for group in media_windows.chunks(4) {
         let mut inputs = Vec::with_capacity(group.len());
@@ -425,7 +372,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    /// Embeds text as `[len, salt]`; counts texts; can fail after N calls.
     struct Fake {
         salt: f32,
         texts: Mutex<Vec<String>>,
@@ -465,8 +411,6 @@ mod tests {
         }
     }
 
-    /// A multimodal embedder that tags what it was given: `[kind, bytes]` per media window and
-    /// `[0, text length]` per text.
     struct MediaFake {
         windows: Mutex<Vec<(crate::embedder::MediaKind, usize)>>,
         texts: AtomicUsize,
@@ -537,7 +481,6 @@ mod tests {
                 doc: media_doc("m2", "a.mp3#t=5,15", "w2"),
                 sparse: None,
             },
-            // The same window as m1 (same content hash): embedded once.
             StoredChunk {
                 doc: media_doc("m3", "a.mp3#t=0,10", "w1"),
                 sparse: None,
@@ -558,7 +501,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(vectors.len(), 4);
-        // 10 s of 16 kHz mono 16-bit is about 320 000 bytes of samples.
         assert_eq!(vectors[0][0], 1.0);
         assert!(
             (310_000.0..=330_000.0).contains(&vectors[0][1]),
@@ -620,8 +562,6 @@ mod tests {
         config
     }
 
-    /// Hands the engine one shared in-memory store per staging path, so a
-    /// second run sees what the first one left in "staging".
     type Stores = Arc<Mutex<HashMap<PathBuf, Arc<Mutex<InMemoryStore>>>>>;
 
     fn stores() -> (Stores, impl Fn(&Path) -> Result<Box<dyn VectorStore>>) {
@@ -694,7 +634,6 @@ mod tests {
         let opener = {
             let map = map.clone();
             move |path: &Path| -> Result<Box<dyn VectorStore>> {
-                // A real store creates its directory on open.
                 std::fs::create_dir_all(path)?;
                 let store = map
                     .lock()
@@ -853,7 +792,6 @@ mod tests {
             |_| {},
         )
         .await;
-        // Same engine, but now the configured embedder is another width.
         let healthy = Fake::new(2.0);
         let (outcome, target) = rebuild(
             dir.path(),
@@ -874,7 +812,6 @@ mod tests {
         drop(map);
     }
 
-    /// Answers with a fixed vector, or fails, or returns what it is told.
     struct Probed {
         answer: std::sync::Mutex<Result<Vec<Vec<f32>>>>,
         calls: AtomicUsize,
@@ -913,7 +850,6 @@ mod tests {
         }
     }
 
-    /// The sparse-only embedder refuses `embed` and says so.
     struct SparseOnly;
 
     #[async_trait]
@@ -1026,7 +962,6 @@ mod tests {
         let (_map, open) = stores();
         let target_config = config(2);
 
-        // No rebuild yet.
         let target = EmbedderIdentity::from_config(&target_config).unwrap();
         assert_eq!(staged_rows(dir.path(), &target, &open).unwrap(), None);
 
@@ -1048,7 +983,6 @@ mod tests {
             "one committed page"
         );
 
-        // A rebuild toward another embedder is not this one's progress.
         let other = EmbedderIdentity::from_config(&config(3)).unwrap();
         assert_eq!(staged_rows(dir.path(), &other, &open).unwrap(), None);
     }
@@ -1085,7 +1019,6 @@ mod tests {
             load_marker(minsync).is_some(),
             "the marker outlives the swap until the cursor records it"
         );
-        // A second call (a run killed before it could save the cursor) is a no-op.
         swap_in(minsync, &live).unwrap();
         assert!(live.join("new").exists());
         finish(minsync);

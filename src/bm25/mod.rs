@@ -1,42 +1,13 @@
-//! Multilingual BM25 tokenization, Okapi BM25 scoring, and a compressed
-//! on-disk inverted index.
-//!
-//! # Architecture
-//!
-//! BM25 complements dense vectors and learned-sparse (SPLADE) retrieval:
-//! - On low-spec PCs that cannot run even a 0.1B SPLADE model, users can
-//!   disable both dense (`--embedder none`) and sparse (`--sparse none`) and
-//!   still get fast, zero-ML, multilingual BM25 retrieval.
-//! - On machines with dense and/or SPLADE enabled, BM25 runs alongside them
-//!   so queries can pick any combination (`bm25`, `vector`, `sparse`, `hybrid`,
-//!   `all`, or explicit `--mode`) — including feeding multi-feature LTR
-//!   rerankers with independent dense + SPLADE + BM25 signals.
-//!
-//! # Modules
-//! - [`tokenizer`]: Pure-Rust multilingual tokenization (English/Latin,
-//!   Korean via `lindera` ko-dic, Japanese via `lindera` IPADIC, Chinese via
-//!   `jieba-rs`, Arabic light stemmer, and `multilingual` script-aware routing).
-//! - [`inverted`]: Compressed on-disk BM25 inverted index (`bm25-index.inv`),
-//!   reusing the block bit-packing and positioned-read design of
-//!   [`crate::sparse::inverted`] with an embedded dictionary, doc-length table,
-//!   and exact Okapi BM25 scoring (k1 = 1.2, b = 0.75).
-
 pub mod inverted;
 pub mod tokenizer;
 
 use crate::sparse::TopK;
 use std::collections::HashMap;
 
-/// Default Okapi BM25 term-frequency saturation parameter.
 pub const DEFAULT_K1: f32 = 1.2;
 
-/// Default Okapi BM25 document-length normalization parameter.
 pub const DEFAULT_B: f32 = 0.75;
 
-/// Lucene-style smooth IDF: `ln(1 + (N - df + 0.5) / (df + 0.5))`.
-/// Always strictly positive for any `df >= 1` and `N >= df`, so even terms
-/// appearing in more than half the corpus still contribute a positive weight
-/// (never negative scores that break top-k heaps or fusion).
 #[inline]
 pub fn idf(doc_count: u64, doc_freq: u32) -> f32 {
     let n = doc_count as f64;
@@ -44,12 +15,6 @@ pub fn idf(doc_count: u64, doc_freq: u32) -> f32 {
     (1.0 + (n - df + 0.5) / (df + 0.5)).ln() as f32
 }
 
-/// Okapi BM25 term score contribution for a single term occurrence in a document.
-///
-/// `tf`: term frequency in the document (`>= 1`).
-/// `doc_len`: document length in tokens (`>= 1`).
-/// `avg_doc_len`: corpus average document length (`> 0`).
-/// `term_idf`: [`idf(doc_count, doc_freq)`].
 #[inline]
 pub fn bm25_tf_component(tf: u32, doc_len: u32, avg_doc_len: f32, k1: f32, b: f32) -> f32 {
     let tf = tf as f32;
@@ -58,7 +23,6 @@ pub fn bm25_tf_component(tf: u32, doc_len: u32, avg_doc_len: f32, k1: f32, b: f3
     (tf * (k1 + 1.0)) / denom
 }
 
-/// Compute term frequencies and total token length for a tokenized document.
 pub fn term_frequencies(tokens: &[String]) -> (Vec<(String, u32)>, u32) {
     let mut counts: HashMap<&str, u32> = HashMap::new();
     for token in tokens {
@@ -73,10 +37,6 @@ pub fn term_frequencies(tokens: &[String]) -> (Vec<(String, u32)>, u32) {
     (pairs, doc_len)
 }
 
-/// Exact Okapi BM25 scoring over an in-memory collection of `(id, tokens)` rows.
-/// Used both by [`crate::vectorstore::memory::InMemoryStore`] and as the
-/// fallback scan when the on-disk BM25 inverted index cannot answer a query
-/// (e.g. unsupported filter, below `min_rows`, or mid-sync before `flush`).
 pub fn score_bm25_scan(
     query_tokens: &[String],
     docs: &[(String, Vec<String>)],
@@ -85,7 +45,6 @@ pub fn score_bm25_scan(
     if topk == 0 || query_tokens.is_empty() || docs.is_empty() {
         return Vec::new();
     }
-    // Count query term frequencies (a repeated query term scales its contribution).
     let mut query_tf: HashMap<&str, u32> = HashMap::new();
     for token in query_tokens {
         *query_tf.entry(token.as_str()).or_insert(0) += 1;
@@ -98,9 +57,7 @@ pub fn score_bm25_scan(
     }
     let avg_dl = (total_len as f64 / n as f64) as f32;
 
-    // Document frequency for each distinct query term across all matching docs.
     let mut df: HashMap<&str, u32> = HashMap::with_capacity(query_tf.len());
-    // Per-document query-term frequencies; only store non-zero hits.
     let mut doc_matches: Vec<(usize, Vec<(&str, u32)>)> = Vec::new();
 
     for (idx, (_, tokens)) in docs.iter().enumerate() {

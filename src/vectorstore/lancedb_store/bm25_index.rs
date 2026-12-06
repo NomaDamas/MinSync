@@ -1,29 +1,16 @@
-//! The on-disk BM25 inverted index beside a LanceDB table, and the rules for
-//! when it may answer a query.
-//!
-//! Mirrors [`super::sparse_index`]: the index is a derived copy of the table's
-//! `text` column tokenized with a specific BM25 language preset. It describes
-//! exactly one version of the table, so it is used only when the table is still
-//! at that version and the query's language matches. Anything wrong with it
-//! falls back to scanning the table directly.
-
 use crate::bm25::inverted::{Bm25IndexMeta, Bm25InvertedFile};
 use crate::error::Result;
 use crate::vectorstore::Filter;
 use std::path::{Path, PathBuf};
 
-/// File name of the BM25 inverted index inside the store directory.
 pub(super) const FILE_NAME: &str = "bm25-index.inv";
 
-/// Smallest table worth indexing on disk: below it a streaming scan is already
-/// sub-millisecond and keeps small workspaces file-free.
 pub(super) const DEFAULT_MIN_ROWS: usize = 64;
 
 pub(super) fn index_path(store_dir: &Path) -> PathBuf {
     store_dir.join(FILE_NAME)
 }
 
-/// Remove any leftover temp files from interrupted BM25 index builds.
 pub(super) fn cleanup_interrupted_builds(store_dir: &Path) -> Result<()> {
     for entry in std::fs::read_dir(store_dir)? {
         let entry = entry?;

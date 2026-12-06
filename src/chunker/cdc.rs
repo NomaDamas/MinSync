@@ -3,12 +3,6 @@ use crate::chunker::Chunker;
 use crate::error::Result;
 use crate::types::Chunk;
 
-/// Content-defined chunker (FastCDC-style gear rolling hash).
-///
-/// Boundaries are chosen by content rather than position, so a small edit
-/// near the top of a file only changes the chunk(s) it touches — downstream
-/// chunk boundaries (and therefore content hashes / doc IDs) stay stable,
-/// letting sync skip re-embedding unchanged chunks.
 pub struct CdcChunker {
     min_size: usize,
     avg_size: usize,
@@ -22,9 +16,6 @@ impl CdcChunker {
         Self::with_context(min_size, avg_size, max_size, HeadingContext::off(str::len))
     }
 
-    /// Derive CDC size parameters from `max_chunk_size`: max = max_chunk_size
-    /// (less the heading context's room), avg = max/2, min = avg/4, with
-    /// floors that keep the gear hash effective.
     pub fn from_config(options: &crate::config::ChunkerOptions) -> Self {
         let cap = options.max_chunk_size.max(64);
         let context = HeadingContext::new(options.heading_context, cap, str::len);
@@ -51,9 +42,6 @@ impl CdcChunker {
 }
 
 impl CdcChunker {
-    /// FastCDC-style cut point for `bytes`: the gear hash restarts at each
-    /// chunk, a stricter mask applies before `avg_size` and a looser one
-    /// after, and `max_size` bounds the worst case.
     fn next_cut(&self, bytes: &[u8]) -> usize {
         let len = bytes.len();
         if len <= self.min_size {
@@ -114,8 +102,6 @@ impl Chunker for CdcChunker {
     }
 }
 
-/// 256-entry gear table generated from a fixed seed (splitmix64) so cut
-/// points are deterministic across runs and platforms.
 fn gear_table() -> &'static [u64; 256] {
     static TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -190,7 +176,6 @@ mod tests {
 
         let chunks = chunker.chunk(&text, "f.md").expect("chunk text");
 
-        // +3 slack: a cut may be pushed forward to the next UTF-8 boundary.
         assert!(chunks.iter().all(|chunk| chunk.text.len() <= 128 + 3));
     }
 

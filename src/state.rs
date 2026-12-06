@@ -13,24 +13,12 @@ pub struct Cursor {
     pub last_synced_at: String,
     pub manifest_hash: String,
     pub chunk_schema_id: String,
-    /// The model that built the stored dense vectors (`embedder.model`), kept
-    /// for readers of older cursors.
     pub embedder_id: String,
-    /// Everything the stored dense vectors depend on. Absent in a cursor
-    /// written before identities were recorded; such an index is read as
-    /// built by `embedder_id`, at the dimension the store holds.
     #[serde(default)]
     pub embedder: Option<EmbedderIdentity>,
     pub collection_path: String,
-    /// The sparse model every stored row was encoded with at the end of the
-    /// last sync. Absent before sparse retrieval existed, or while the
-    /// encoding phase has not completed (an interrupted or failed run):
-    /// sparse and hybrid queries refuse such an index.
     #[serde(default)]
     pub sparse_id: Option<String>,
-    /// The BM25 tokenizer language preset active when the last sync built the
-    /// on-disk BM25 inverted index. When `[bm25].language` changes, the next
-    /// sync notices the mismatch and rebuilds `bm25-index.inv`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bm25_language: Option<String>,
 }
@@ -60,10 +48,6 @@ impl Cursor {
         atomic_write_json(self, path)
     }
 
-    /// Why the stored dense vectors cannot serve `wanted`, or `None`. A
-    /// cursor written before identities were recorded can only vouch for the
-    /// model, so for it a change of dimension or passage prefix goes unseen
-    /// until the next sync records them.
     pub fn embedder_difference(&self, wanted: &EmbedderIdentity) -> Option<String> {
         match &self.embedder {
             Some(stored) => stored.difference(wanted),
@@ -115,7 +99,6 @@ impl Transaction {
 }
 
 impl FileLock {
-    /// Acquire exclusive lock. If wait=false and lock held, return LockFailed error.
     pub fn acquire(path: &Path, wait: bool) -> Result<Self> {
         use fs2::FileExt;
 
@@ -204,8 +187,6 @@ mod tests {
 
     #[test]
     fn test_cursor_from_the_bm25_era_loads_without_a_sparse_model() {
-        // What sync wrote before sparse retrieval: `lexical_language`, no
-        // `sparse_id`. It must load (as "never sparse-encoded"), not fail.
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("cursor.json");
         std::fs::write(

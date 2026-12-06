@@ -50,7 +50,6 @@ impl Chunker for ChonkieChunker {
             .size(self.max_chunk_size)
             .delimiters(&self.delimiters)
             .map(|piece| {
-                // Every piece is a subslice of `bytes`.
                 let start = piece.as_ptr() as usize - bytes.as_ptr() as usize;
                 let chunk = Chunk {
                     text: String::from_utf8_lossy(piece).into_owned(),

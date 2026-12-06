@@ -1,6 +1,3 @@
-//! CLI command handlers. `main.rs` stays a thin binary: parse args, set up
-//! logging, dispatch here, and map errors to exit codes.
-
 use crate::cli::{Cli, Commands, OutputFormat, ProgressFormat, QueryMode, Retrievers};
 use crate::error::MinSyncError;
 use crate::error::Result;
@@ -8,12 +5,8 @@ use crate::sync::MinSync;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Exit code of a sync that completed but skipped files that failed to
-/// index (see `SyncResult.files_failed`). Hard failures keep their own codes
-/// (`MinSyncError::exit_code`).
 pub const EXIT_PARTIAL_SYNC: i32 = 6;
 
-/// Run a command and return the process exit code on success.
 pub async fn run(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<i32> {
     if let Commands::Sync {
         full,
@@ -191,10 +184,6 @@ fn init(
     Ok(())
 }
 
-/// The sparse (SPLADE) encoder the workspace's `[sparse]` section describes,
-/// or `None` when `[sparse] id = "none"`.
-/// Construction is cheap: the native model loads on first use, so a command
-/// that never encodes (an up-to-date sync, `status`) never loads it.
 pub(crate) fn optional_sparse_encoder(
     config: &crate::config::Config,
 ) -> Result<Option<std::sync::Arc<dyn crate::sparse::SparseEncoder>>> {
@@ -204,11 +193,8 @@ pub(crate) fn optional_sparse_encoder(
     )
 }
 
-/// Where `minsync sync` sends its machine-readable progress stream.
 struct ProgressOptions {
-    /// `--progress jsonl`: events go to stdout.
     stdout: bool,
-    /// `--progress-file`: events go to this file.
     file: Option<PathBuf>,
     heartbeat: std::time::Duration,
 }
@@ -238,17 +224,12 @@ impl ProgressOptions {
     }
 }
 
-/// Refuse a `--progress-file` that would clobber MinSync state (`.minsync/`,
-/// e.g. the resume log or cursor) or that would be indexed as a source file.
-/// Paths outside the workspace are always fine; paths inside it must be
-/// excluded by the root `.minsyncignore`. Runs before the file is truncated.
 fn check_progress_file_location(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
     let Some(file_name) = path.file_name() else {
-        return Ok(()); // let File::create report the unusable path
+        return Ok(());
     };
     let absolute = root.join(path);
     let parent = absolute.parent().unwrap_or(root);
-    // Unresolvable parent: File::create reports the real error.
     let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize()) else {
         return Ok(());
     };
@@ -289,7 +270,6 @@ async fn sync(
     progress: ProgressOptions,
 ) -> Result<i32> {
     require_initialized(minsync_dir)?;
-    // Fail on an unusable progress sink before taking the lock or syncing.
     let reporter = progress.reporter(&root)?;
     let mut ms = MinSync::new(root.clone());
     if let Some(reporter) = &reporter {
@@ -307,13 +287,9 @@ async fn sync(
     let chunker = crate::chunker::create_chunker(&config)?;
     let embedder = crate::embedder::create_embedder(&config)?;
     let result = if reembed {
-        // The rebuild opens its own stores: the live one at the dimension the
-        // index holds, a staging one at the configured dimension.
         ms.reembed_locked(chunker.as_ref(), embedder.as_ref(), dry_run)
             .await?
     } else {
-        // Before the store is opened: it would object to another dimension
-        // with its own error, not the cause.
         if !dry_run {
             crate::query::ensure_dense_matches(minsync_dir, &config)?;
         }
@@ -329,9 +305,6 @@ async fn sync(
         .await?
     };
 
-    // stdout carries the event stream when `--progress jsonl` is on, so the
-    // human summary moves to stderr and the final JSON result becomes the
-    // last, compact line (one JSON value per line). Otherwise unchanged.
     let events_on_stdout = progress.stdout;
     let mut out: Box<dyn std::io::Write> = if events_on_stdout {
         Box::new(std::io::stderr())
@@ -415,7 +388,6 @@ async fn sync(
         }
     }
     if matches!(format, OutputFormat::Text) {
-        // Entries already listed as skipped files above are not repeated.
         for error in result
             .scan_errors
             .iter()
@@ -442,27 +414,17 @@ async fn query(
     bm25: Option<bool>,
 ) -> Result<()> {
     require_initialized(minsync_dir)?;
-    // No writer lock here: querying only reads. LanceDB gives snapshot
-    // isolation (the table pins the latest version at open time) and the
-    // read-only store never creates or migrates anything, so search stays
-    // available while a sync holds the lock. Results may lag the in-flight
-    // sync; they are always consistent.
     let config = crate::config::Config::load(&minsync_dir.join("config.toml"))?;
     let retrievers = Retrievers::resolve(mode, vector, sparse, bm25, &config)?;
     if retrievers.vector {
         crate::query::ensure_dense_matches(minsync_dir, &config)?;
     }
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
-    // Dense modes were just checked against the cursor, so the configured and
-    // the stored width agree; sparse/bm25 queries must not care that they do not.
     let store = crate::vectorstore::create_vectorstore_readonly_with_dimension(
         &config,
         &store_path,
         crate::embedder_identity::stored_dimension(minsync_dir, &config)?,
     )?;
-    // Each retriever is built only when toggled on: a bm25 query loads neither
-    // dense nor SPLADE; a sparse query never constructs dense; a vector query
-    // never loads SPLADE.
     let embedder: Box<dyn crate::embedder::Embedder> = if retrievers.vector {
         crate::embedder::create_embedder(&config)?
     } else {
@@ -536,9 +498,6 @@ async fn status(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<
     Ok(())
 }
 
-/// `minsync optimize`: compact + re-index + prune only. Takes the writer
-/// lock (never races a sync) but embeds nothing and reads no source files,
-/// so it can repair a store too fragmented for `sync` to make progress.
 fn optimize(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<()> {
     require_initialized(minsync_dir)?;
     let _lock = crate::state::FileLock::acquire(&minsync_dir.join("lock"), false)?;
@@ -559,10 +518,6 @@ fn optimize(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
-/// One materialization-stage session over stdin/stdout. Needs no initialized
-/// workspace: the stage keeps its own state under `state_dir`. Exit code: 0
-/// after `finish`, 3 when another run holds the stage lock, 1 when input ended
-/// before `finish` (the run stays resumable).
 fn stage(state_dir: &std::path::Path) -> Result<i32> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -609,9 +564,6 @@ async fn check(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<i
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
-    // The report above is for a person or a host that reads it; the exit code is for the host that does not.
-    // `sync` already exits with these codes when the same stage fails, so a host maps them the same way.
-    // The reason goes to stderr as it is: `result.errors` already says which stage failed.
     let failed = if !result.embedder_ok || !result.sparse_ok {
         Some(MinSyncError::Embedding(String::new()).exit_code())
     } else if !result.vectorstore_ok {
@@ -742,8 +694,6 @@ struct ServeArgs {
     multimodal: bool,
 }
 
-/// Sparse encoder settings `serve --sparse` runs with: the workspace's
-/// `[sparse]` section when present, else defaults; `--embedder` overrides the id.
 fn serve_sparse_settings(
     minsync_dir: &std::path::Path,
     id: Option<String>,
@@ -764,9 +714,6 @@ fn serve_sparse_settings(
     Ok(settings)
 }
 
-/// Embedder settings `serve` runs with: the workspace config when present
-/// (its device/dtype/limits/prefixes), else defaults; `--embedder`
-/// overrides the id.
 fn serve_settings(
     minsync_dir: &std::path::Path,
     embedder: Option<String>,
@@ -840,9 +787,6 @@ async fn serve(
     } else {
         crate::serve::EngineKind::Dense
     };
-    // Dense, sparse and multimodal servers differ only in the engine, the
-    // identity of the model instance and which section names the model;
-    // everything after that is shared.
     let (instance, query_prefix, passage_prefix, model, max_length, device, dtype) = if args.sparse
     {
         let settings = serve_sparse_settings(minsync_dir, args.embedder.clone())?;
@@ -884,11 +828,6 @@ async fn serve(
             settings.dtype.clone(),
         )
     };
-    // Another launcher (`inl serve`, another `minsync serve`) may already run
-    // a server for this `(kind, model)` that would produce the same vectors;
-    // adopt it instead of loading a second copy. Its instance key encodes a
-    // device/dtype this workspace did not choose, so discovery is by
-    // `(kind, model)` plus the guard in `find_adoptable`.
     if let Some(found) = crate::serve::find_adoptable(
         &crate::serve::serve_root(),
         &model,
@@ -943,7 +882,6 @@ async fn serve(
     Ok(reason.exit_code())
 }
 
-/// Print a `serving` / `adopted` event in the CLI's output format.
 fn print_event(
     format: &OutputFormat,
     event: &str,
@@ -972,7 +910,6 @@ fn print_event(
     Ok(())
 }
 
-/// SIGTERM or Ctrl-C.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

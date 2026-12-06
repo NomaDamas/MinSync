@@ -1,18 +1,3 @@
-//! Pure-Rust multilingual BM25 tokenization.
-//!
-//! Supported language presets:
-//! - `multilingual` (default): script-aware segmentation that routes each
-//!   contiguous script span to the appropriate analyzer (Korean -> lindera
-//!   ko-dic, Japanese -> lindera IPADIC, Chinese/Han -> jieba-rs, Arabic ->
-//!   light stemmer, Latin/Cyrillic/digits/identifiers -> simple lowercased
-//!   alphanumeric + identifier splitting).
-//! - `simple`: fast whitespace/punctuation/identifier tokenizer (Latin & code).
-//! - `ko`: Korean morphological analysis (`lindera` embedded `ko-dic`, pure
-//!   Rust, no external C++ shared library required) plus Latin/identifier tokens.
-//! - `ja`: Japanese morphological analysis (`lindera` embedded `ipadic`).
-//! - `zh`: Chinese word segmentation (`jieba-rs`).
-//! - `ar`: Arabic light prefix/suffix stemmer.
-
 use crate::error::{MinSyncError, Result};
 use jieba_rs::Jieba;
 use lindera::dictionary::load_dictionary;
@@ -35,7 +20,6 @@ pub fn validate_language(language: &str) -> Result<()> {
     }
 }
 
-/// Tokenize `text` according to `language` preset into normalized BM25 terms.
 pub fn tokenize(text: &str, language: &str) -> Result<Vec<String>> {
     validate_language(language)?;
     if text.trim().is_empty() {
@@ -52,15 +36,10 @@ pub fn tokenize(text: &str, language: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Tokenize `text` and return a space-joined string (for debugging / display).
 pub fn tokenize_to_string(text: &str, language: &str) -> Result<String> {
     Ok(tokenize(text, language)?.join(" "))
 }
 
-/// Lowercased tokens from whitespace/punctuation splitting, also preserving
-/// exact identifiers (e.g. `ERR_404`, `foo-bar`, `v1.2.3`) and splitting
-/// compound code identifiers on `_`/`-`/`.` so both exact and sub-token
-/// queries match.
 fn simple_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| {
@@ -125,18 +104,10 @@ fn zh_tokenizer() -> &'static Jieba {
     TOKENIZER.get_or_init(Jieba::new)
 }
 
-/// Filter out pure punctuation/whitespace tokens produced by morphological
-/// analyzers while keeping all alphanumeric/ideographic/syllabic terms.
 fn is_meaningful_token(s: &str) -> bool {
     !s.is_empty() && s.chars().any(|c| c.is_alphanumeric())
 }
 
-/// Keep Korean content morphemes (nouns, verb/adj stems, roots, general
-/// adverbs, foreign/Hanja/numbers, and dictionary-unknown proper nouns) and
-/// drop grammatical particles (`J*`), endings (`E*`), and copulas (`VCP`/`VCN`).
-/// Measured on MIRACL-ko & Ko-StrategyQA: improves Ko-StrategyQA nDCG@10 by
-/// +1.46%p, MIRACL-ko Rec@100 by +4.79%p, and speeds up BM25 queries 6-15x
-/// by avoiding high-frequency particle posting lists.
 fn is_korean_content_pos(pos: &str) -> bool {
     pos.starts_with('N')
         || pos.starts_with("VV")
@@ -266,31 +237,31 @@ enum Script {
 fn is_hangul(c: char) -> bool {
     matches!(
         c as u32,
-        0xAC00..=0xD7AF // Hangul Syllables
-        | 0x1100..=0x11FF // Hangul Jamo
-        | 0x3130..=0x318F // Hangul Compatibility Jamo
-        | 0xA960..=0xA97F // Hangul Jamo Extended-A
-        | 0xD7B0..=0xD7FF // Hangul Jamo Extended-B
+        0xAC00..=0xD7AF
+        | 0x1100..=0x11FF
+        | 0x3130..=0x318F
+        | 0xA960..=0xA97F
+        | 0xD7B0..=0xD7FF
     )
 }
 
 fn is_kana(c: char) -> bool {
     matches!(
         c as u32,
-        0x3040..=0x309F // Hiragana
-        | 0x30A0..=0x30FF // Katakana
-        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
-        | 0xFF66..=0xFF9F // Halfwidth Katakana
+        0x3040..=0x309F
+        | 0x30A0..=0x30FF
+        | 0x31F0..=0x31FF
+        | 0xFF66..=0xFF9F
     )
 }
 
 fn is_han(c: char) -> bool {
     matches!(
         c as u32,
-        0x4E00..=0x9FFF // CJK Unified Ideographs
-        | 0x3400..=0x4DBF // CJK Extension A
-        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
-        | 0x20000..=0x2A6DF // CJK Extension B
+        0x4E00..=0x9FFF
+        | 0x3400..=0x4DBF
+        | 0xF900..=0xFAFF
+        | 0x20000..=0x2A6DF
     )
 }
 
@@ -319,15 +290,6 @@ fn classify_char(c: char) -> Script {
     }
 }
 
-/// Script-aware multilingual tokenization:
-/// - Hangul spans -> `lindera` ko-dic (Korean morphological decomposition)
-/// - Kana spans -> `lindera` IPADIC (Japanese morphological decomposition)
-/// - Han spans -> BOTH `jieba-rs` (Chinese segmentation) AND `lindera` IPADIC
-///   (Japanese Kanji compounds), merged with per-span dedup. This makes
-///   `"我们中出了一个叛徒"` (Chinese) and `"関西国際空港"` (pure-Kanji Japanese)
-///   both match reliably without fragile document-level script heuristics.
-/// - Arabic spans -> Arabic light stemmer
-/// - Latin, Cyrillic, numbers, code identifiers -> `simple_tokens`
 fn multilingual_tokens(text: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -345,9 +307,6 @@ fn multilingual_tokens(text: &str) -> Result<Vec<String>> {
                 out.extend(lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?);
             }
             Script::Han => {
-                // Pure Han span (Chinese or pure-Kanji Japanese): run both
-                // analyzers and union their distinct tokens so Chinese text
-                // and pure-Kanji Japanese queries both match.
                 let zh = chinese_tokens(buf);
                 let ja = lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?;
                 if zh == ja {
@@ -423,7 +382,6 @@ mod tests {
         assert!(refund.contains(&"정책".to_string()), "{refund:?}");
         assert!(refund.contains(&"배송".to_string()), "{refund:?}");
         assert!(refund.contains(&"안내".to_string()), "{refund:?}");
-        // Content-POS filtering strips Korean particles and endings.
         assert!(
             !refund.contains(&"과".to_string()),
             "particle 과 should be filtered: {refund:?}"

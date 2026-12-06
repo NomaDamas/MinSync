@@ -1,11 +1,3 @@
-//! The committed state of a stage between runs.
-//!
-//! The journal records what a run committed *while it runs*; at the end of a
-//! successful run it is compacted into this snapshot (one atomic write) and
-//! deleted. The snapshot is therefore never rewritten per item, only once per
-//! run, and a crash at any point leaves either the old snapshot plus a
-//! resumable journal, or the new snapshot.
-
 use super::fsio::atomic_write;
 use super::journal::{Outcome, OutputRef, Record};
 use crate::error::{MinSyncError, Result};
@@ -15,13 +7,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const SNAPSHOT_FILE: &str = "snapshot.json";
-/// Snapshot format written by this build. Format 1 stored only committed
-/// items and failures; format 2 adds deliberate omissions (`skipped`) and the
-/// deferred-failure fields. A snapshot from a newer build is refused.
 pub const SNAPSHOT_FORMAT: u32 = 2;
 
-/// A committed item: the source version and processing fingerprint it was
-/// built under, and the output that holds the result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotItem {
     pub version: String,
@@ -29,27 +16,18 @@ pub struct SnapshotItem {
     pub output: OutputRef,
 }
 
-/// The latest failure of an item that has no newer commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedItem {
     pub version: Option<String>,
     pub error: String,
-    /// The processing fingerprint the item failed under; `None` in snapshots
-    /// written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// The failure is deferred: it is not retried while the source version,
-    /// processing fingerprint and retry fingerprint stay the same.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deferred: bool,
-    /// The retry fingerprint in effect when the failure was deferred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_fingerprint: Option<String>,
 }
 
-/// A deliberate, successful omission: the item has no output and none is
-/// expected while its source version and processing fingerprint stay the
-/// same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedItem {
     pub version: String,
@@ -86,9 +64,6 @@ impl Snapshot {
         }
     }
 
-    /// `Ok(None)` when no snapshot exists yet. A snapshot that exists but
-    /// cannot be trusted is an error, not an empty baseline: treating it as
-    /// empty would orphan every output it described.
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -119,18 +94,6 @@ impl Snapshot {
         atomic_write(path, &serde_json::to_vec(self)?)
     }
 
-    /// One ledger record's effect on the durable state: the single rule the
-    /// running [`Ledger`](super::journal::Ledger) and the committed snapshot
-    /// agree on.
-    ///
-    /// * a completion replaces an omission and clears the failure;
-    /// * an omission replaces a completion and clears the failure;
-    /// * a failure is kept without erasing an earlier completion, unless it
-    ///   discarded that completion's output.
-    ///
-    /// `fingerprint` is the processing fingerprint of the run that wrote
-    /// `record`, which is what a completion or omission is reused under.
-    /// Returns the record's outcome so a caller can count what it folded.
     pub(super) fn apply_record(&mut self, record: &Record, fingerprint: &str) -> Outcome {
         match record.outcome {
             Outcome::Committed => {
@@ -184,13 +147,6 @@ impl Snapshot {
         record.outcome
     }
 
-    /// Identity of the committed state, for a run header's `baseline`. It
-    /// covers what was committed, omitted and failed, not when the file was
-    /// written.
-    ///
-    /// A snapshot written before deliberate omissions and deferred failures
-    /// existed hashes exactly as it did then (their maps and fields are
-    /// absent), so a run interrupted by an older build still resumes.
     pub fn hash(&self) -> String {
         let mut hasher = Sha256::new();
         for (key, item) in &self.items {
@@ -366,8 +322,6 @@ mod tests {
         assert!(a.hash().starts_with("sha256:"));
     }
 
-    /// A snapshot written before omissions and deferral existed hashed only
-    /// its items and plain failures; the extended hash must not move.
     #[test]
     fn hash_of_a_legacy_shaped_snapshot_is_unchanged() {
         let mut snapshot = Snapshot::new("parse", "corpus");
@@ -386,7 +340,6 @@ mod tests {
         assert_eq!(snapshot.hash(), legacy_hash(&snapshot));
     }
 
-    /// The pre-extension hash, kept here as the oracle for the test above.
     fn legacy_hash(snapshot: &Snapshot) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();

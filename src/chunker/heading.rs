@@ -1,38 +1,22 @@
-//! Heading context: a first line naming the source path and the Markdown
-//! heading trail a chunk sits under (`docs/guide.md > Install > macOS`).
-//!
-//! The line is part of [`Chunk::text`], so the stored row, the dense embedder
-//! and the sparse encoder all read exactly the same text, and the content hash
-//! (and so the doc id) covers it. Its room is reserved out of the chunker's
-//! cap, so a chunk with its context still never exceeds `max_chunk_size`.
-
 use crate::types::Chunk;
 use std::path::Path;
 
-/// Measures text in the unit a chunker caps chunks in (chars, bytes, ...).
 pub(crate) type Measure = fn(&str) -> usize;
 
-/// Share of the cap held back for the context line: `cap / CONTEXT_SHARE`.
 const CONTEXT_SHARE: usize = 8;
 
 const SEPARATOR: &str = " > ";
 
-/// File extensions whose `#` lines are Markdown headings. Anywhere else a `#`
-/// line is a comment, a shebang or data, so those files get only their path.
 const MARKDOWN_EXTENSIONS: [&str; 3] = ["md", "markdown", "mdx"];
 
-/// Adds the heading context to chunk bodies, or leaves them as they are when
-/// the context is off.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeadingContext {
     enabled: bool,
-    /// Room for the context line and its newline, in the chunker's unit.
     reserve: usize,
     measure: Measure,
 }
 
 impl HeadingContext {
-    /// The context for a chunker that caps chunks at `cap` units of `measure`.
     pub(crate) fn new(enabled: bool, cap: usize, measure: Measure) -> Self {
         Self {
             enabled,
@@ -45,12 +29,10 @@ impl HeadingContext {
         Self::new(false, 0, measure)
     }
 
-    /// The cap left for a chunk's body.
     pub(crate) fn body_cap(&self, cap: usize) -> usize {
         cap.saturating_sub(self.reserve)
     }
 
-    /// Chunk schema id: the context changes every chunk, so it is part of it.
     pub(crate) fn schema_id(&self, base: &str) -> String {
         if self.enabled {
             format!("{base}+heading")
@@ -59,10 +41,6 @@ impl HeadingContext {
         }
     }
 
-    /// `chunks` pairs each chunk with the byte offset in `source` where its
-    /// text begins, in source order. Each chunk gets the path and the
-    /// headings in effect where it starts as its `heading_path` and as the
-    /// first line of its text.
     pub(crate) fn apply(
         &self,
         source: &str,
@@ -86,8 +64,6 @@ impl HeadingContext {
             .collect()
     }
 
-    /// The longest context line that fits the reserve with its newline:
-    /// outermost headings go first, then the end of the path.
     fn fit(&self, path: &str, headings: &[&str]) -> String {
         let fits = |line: &str| (self.measure)(line) + (self.measure)("\n") <= self.reserve;
         for skip in 0..headings.len() {
@@ -124,13 +100,10 @@ struct Heading<'a> {
     text: &'a str,
 }
 
-/// The headings in effect at increasing offsets of one source text.
 struct Trail<'a> {
     source: &'a str,
     headings: Vec<Heading<'a>>,
-    /// Index of the first heading not yet on `stack`.
     next: usize,
-    /// `(level, text)` of the open sections, outermost first.
     stack: Vec<(usize, &'a str)>,
 }
 
@@ -148,9 +121,6 @@ impl<'a> Trail<'a> {
         }
     }
 
-    /// Headings a chunk starting at byte `start` sits under. A chunk whose
-    /// first non-blank line is itself a heading names only that heading's
-    /// ancestors: the heading is already in its text.
     fn at(&mut self, start: usize) -> Vec<&'a str> {
         let first = first_content(self.source, start);
         if self
@@ -158,7 +128,6 @@ impl<'a> Trail<'a> {
             .checked_sub(1)
             .is_some_and(|last| self.headings[last].offset >= first)
         {
-            // Out of order: rebuild from the top.
             self.next = 0;
             self.stack.clear();
         }
@@ -179,15 +148,12 @@ impl<'a> Trail<'a> {
     }
 }
 
-/// Close every open section at `level` or deeper.
 fn close(stack: &mut Vec<(usize, &str)>, level: usize) {
     while stack.last().is_some_and(|&(open, _)| open >= level) {
         stack.pop();
     }
 }
 
-/// Offset of the first non-blank content at or after `start`. A start inside a
-/// multi-byte char (byte-capped chunkers can cut there) moves to the next char.
 fn first_content(source: &str, start: usize) -> usize {
     let mut offset = start.min(source.len());
     while !source.is_char_boundary(offset) {
@@ -202,7 +168,6 @@ fn first_content(source: &str, start: usize) -> usize {
     offset
 }
 
-/// ATX headings (`#` to `######`) outside fenced code blocks, in order.
 fn atx_headings(source: &str) -> Vec<Heading<'_>> {
     let mut headings = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
@@ -213,7 +178,7 @@ fn atx_headings(source: &str) -> Vec<Heading<'_>> {
         let line = line.trim_end_matches(['\n', '\r']);
         let content = line.trim_start_matches(' ');
         if line.len() - content.len() > 3 {
-            continue; // indented code
+            continue;
         }
         if let Some((marker, length)) = fence_marker(content) {
             match fence {
@@ -243,7 +208,6 @@ fn atx_headings(source: &str) -> Vec<Heading<'_>> {
     headings
 }
 
-/// A run of at least three backticks or tildes opening a line.
 fn fence_marker(content: &str) -> Option<(u8, usize)> {
     let marker = *content.as_bytes().first()?;
     if marker != b'`' && marker != b'~' {
@@ -253,7 +217,6 @@ fn fence_marker(content: &str) -> Option<(u8, usize)> {
     (length >= 3).then_some((marker, length))
 }
 
-/// Level and text of an ATX heading line, without its optional closing `#`s.
 fn atx_heading(content: &str) -> Option<(usize, &str)> {
     let level = content.bytes().take_while(|&byte| byte == b'#').count();
     if !(1..=6).contains(&level) {
@@ -294,8 +257,6 @@ mod tests {
         }
     }
 
-    /// Chunks starting at each of `starts` (a substring of `source`, searched
-    /// from the previous start), each running to the next start.
     fn chunks_at(source: &str, starts: &[&str]) -> Vec<(usize, Chunk)> {
         let mut offsets = Vec::new();
         let mut from = 0;
@@ -350,8 +311,6 @@ mod tests {
 
     #[test]
     fn a_chunk_opening_with_a_heading_names_only_its_ancestors() {
-        // The heading itself is the chunk's first body line; a blank line
-        // before it does not change that.
         let chunks = context(4096).apply(
             GUIDE,
             "docs/guide.md",
@@ -397,7 +356,6 @@ mod tests {
     fn a_long_trail_drops_its_outermost_headings_first() {
         let outer = "O".repeat(30);
         let source = format!("# {outer}\n\n## Inner\n\nbody\n");
-        // cap 320 chars reserves 40 for the line and its newline.
         let chunks = context(320).apply(&source, "p.md", chunks_at(&source, &["body"]));
 
         assert_eq!(chunks[0].heading_path, "p.md > Inner");
@@ -409,13 +367,11 @@ mod tests {
 
         let chunks = context(320).apply("body\n", &path, chunks_at("body\n", &["body"]));
 
-        // 40 chars reserved: 39 for the line, 1 for its newline.
         assert_eq!(chunks[0].heading_path, path[..39]);
     }
 
     #[test]
     fn chunk_starts_off_a_char_boundary_are_tolerated() {
-        // Byte-capped chunkers can cut inside a multi-byte char.
         let source = "# 제목\n\n한국어 본문\n";
         let inside = source.find("국").expect("char") + 1;
 
@@ -439,8 +395,6 @@ mod tests {
         crate::chunker::create_chunker(&config).expect("create chunker")
     }
 
-    /// Long nested Korean headings, paragraphs, a table and a delimiter-less
-    /// line: every shape that pushes a chunker to its cap.
     fn stress_document() -> String {
         let mut document = String::new();
         for section in 0..6 {
@@ -470,8 +424,6 @@ mod tests {
     fn every_chunker_keeps_context_and_body_within_max_chunk_size() {
         let document = stress_document();
         let path = "보고서/2026/예산_편성_세부_내역서_최종본.hwp.md";
-        // cdc pushes a cut forward to the next UTF-8 boundary: up to 3 bytes.
-        // line-cdc counts tokens, and its cap is at most 1843 (native 2048).
         let cases: [(&str, Measure, usize); 4] = [
             ("recursive", chars, 0),
             ("cdc", str::len, 3),
@@ -497,7 +449,6 @@ mod tests {
                         chunk.text
                     );
                 }
-                // A small cap leaves room for (part of) the path only.
                 if cap == 4096 {
                     assert!(
                         chunks.iter().any(|c| c.heading_path.contains(" > ")),
