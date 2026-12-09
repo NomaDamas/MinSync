@@ -564,6 +564,12 @@ fn hardware_auto_selects_safe_retriever_plan_for_low_mid_and_high_spec_machines(
             "16GB Windows laptop (4 cores, no CUDA)",
             serde_json::json!({"os":"windows","arch":"x86_64","cores":4,"total_ram_bytes":16*gib,"cuda_gpus":[]}),
             "none",
+            "none",
+        ),
+        (
+            "16GB Windows PC with RTX 3050 6GB",
+            serde_json::json!({"os":"windows","arch":"x86_64","cores":8,"total_ram_bytes":16*gib,"cuda_gpus":[{"name":"NVIDIA GeForce RTX 3050","vram_mib":6144}]}),
+            "none",
             minsync::config::DEFAULT_SPARSE_ID,
         ),
         (
