@@ -98,7 +98,7 @@ impl Hardware {
 
     pub fn recommend(&self) -> HardwareProfile {
         let Some(ram_bytes) = self.total_ram_bytes else {
-            return if self.has_accelerator() || self.cores >= SPLADE_MIN_CPU_CORES {
+            return if self.has_accelerator() {
                 HardwareProfile::SparseAndBm25
             } else {
                 HardwareProfile::Bm25Only
@@ -114,9 +114,7 @@ impl Hardware {
             return HardwareProfile::Full;
         }
 
-        if ram_bytes >= SPLADE_MIN_RAM_GIB * GIB
-            && (self.has_accelerator() || self.cores >= SPLADE_MIN_CPU_CORES)
-        {
+        if ram_bytes >= SPLADE_MIN_RAM_GIB * GIB && self.has_accelerator() {
             return HardwareProfile::SparseAndBm25;
         }
 
@@ -158,22 +156,17 @@ impl Hardware {
                     )
                 } else {
                     format!(
-                        "SPLADE + BM25 (dense 0.6B skipped without an {}-GB+ CUDA GPU)",
+                        "SPLADE + BM25 (dense 0.6B skipped below {}-GB CUDA VRAM)",
                         DENSE_MIN_CUDA_VRAM_MIB / 1000
                     )
                 }
             }
             HardwareProfile::Bm25Only => {
-                if self
-                    .total_ram_bytes
-                    .is_some_and(|b| b < SPLADE_MIN_RAM_GIB * GIB)
-                {
-                    format!(
-                        "BM25 only (RAM < {SPLADE_MIN_RAM_GIB} GiB; skipping neural models to avoid desktop memory pressure/swap)"
-                    )
+                if !self.has_accelerator() {
+                    "BM25 only (no discrete GPU detected; skipping neural inference)".to_string()
                 } else {
                     format!(
-                        "BM25 only (CPU-only with < {SPLADE_MIN_CPU_CORES} cores; skipping neural inference)"
+                        "BM25 only (RAM < {SPLADE_MIN_RAM_GIB} GiB; skipping neural models to avoid desktop memory pressure/swap)"
                     )
                 }
             }
@@ -331,14 +324,12 @@ mod tests {
     }
 
     #[test]
-    fn windows_profiles_gate_dense_on_cuda_and_splade_on_ram_and_cores() {
+    fn windows_profiles_require_discrete_gpu_for_dense_and_splade() {
         assert_eq!(win(8, 8, None).recommend(), HardwareProfile::Bm25Only);
         assert_eq!(win(16, 2, None).recommend(), HardwareProfile::Bm25Only);
-        assert_eq!(win(16, 4, None).recommend(), HardwareProfile::SparseAndBm25);
-        assert_eq!(
-            win(32, 12, None).recommend(),
-            HardwareProfile::SparseAndBm25
-        );
+        assert_eq!(win(16, 4, None).recommend(), HardwareProfile::Bm25Only);
+        assert_eq!(win(32, 12, None).recommend(), HardwareProfile::Bm25Only);
+        assert_eq!(win(64, 16, None).recommend(), HardwareProfile::Bm25Only);
         assert_eq!(
             win(16, 8, Some(6144)).recommend(),
             HardwareProfile::SparseAndBm25
