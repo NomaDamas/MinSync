@@ -1,22 +1,24 @@
-use super::bm25_index::{self, Scope as Bm25Scope};
+use super::bm25_index;
 use super::filters::{
     column_in_filter, filter_to_sql, has_sparse_filter, id_in_filter, missing_sparse_filter,
 };
 use super::index::{
-    compact_if_fragmented, compaction_options, maintain_index, maintain_scalar_indexes,
+    bm25_fts_index_ready, bm25_fts_segment_count, compact_if_fragmented, compaction_options,
+    drop_bm25_fts_index, maintain_bm25_fts_index, maintain_index, maintain_scalar_indexes,
 };
 use super::schema::{
-    add_sparse_batch, batch_to_documents, batch_to_hash_embeddings, batch_to_hash_sparse,
-    batch_to_query_hits, batch_to_scored_hits, batch_to_sparse_targets, batch_to_stored_chunks,
-    count_sparse_batch, dedupe_documents, docs_to_batch, schema, score_sparse_batch, sparse_fields,
+    add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
+    batch_to_hash_sparse, batch_to_query_hits, batch_to_scored_hits, batch_to_sparse_targets,
+    batch_to_stored_chunks, bm25_tokens_field, bm25_tokens_to_batch, count_sparse_batch,
+    dedupe_documents, docs_to_batch, schema, score_sparse_batch, sparse_fields,
     sparse_rows_to_batch, string_col, updates_to_batch, validate_schema, validate_vector,
 };
 use super::sparse_index::{self, Scope};
 use super::{
-    to_store_error, IndexingConfig, DISTANCE_COLUMN, DISTANCE_TYPE, SPARSE_INDICES_COLUMN,
-    SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, TABLE_NAME, VECTOR_COLUMN,
+    to_store_error, IndexingConfig, BM25_TOKENS_COLUMN, DISTANCE_COLUMN, DISTANCE_TYPE,
+    SCORE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, TABLE_NAME,
+    VECTOR_COLUMN,
 };
-use crate::bm25::inverted::Bm25IndexBuilder;
 use crate::bm25::score_bm25_scan;
 use crate::bm25::tokenizer::tokenize as bm25_tokenize;
 use crate::error::{MinSyncError, Result};
@@ -27,6 +29,7 @@ use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarge
 use arrow_array::{Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema;
 use futures::TryStreamExt;
+use lancedb::index::scalar::FullTextSearchQuery;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
 use lancedb::table::NewColumnTransform;
 use lancedb::table::OptimizeAction;
@@ -37,6 +40,57 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const RESCORE_CHUNK: usize = 512;
+const BM25_BACKFILL_BATCH: usize = 1024;
+const BM25_META_FILE: &str = "bm25-fts-meta.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Bm25FtsMeta {
+    language: String,
+    single_source_id: Option<String>,
+}
+
+enum SimplifiedFilter {
+    Everything,
+    Nothing,
+    Remaining(Filter),
+}
+
+fn simplify_source_filter(
+    filter: Option<&Filter>,
+    single_source_id: Option<&str>,
+) -> SimplifiedFilter {
+    let Some(filter) = filter else {
+        return SimplifiedFilter::Everything;
+    };
+    let Some(expected) = single_source_id else {
+        return SimplifiedFilter::Remaining(filter.clone());
+    };
+    match filter {
+        Filter::Eq(field, value) if field == "source_id" => {
+            if value == expected {
+                SimplifiedFilter::Everything
+            } else {
+                SimplifiedFilter::Nothing
+            }
+        }
+        Filter::And(nested) => {
+            let mut kept = Vec::new();
+            for item in nested {
+                match simplify_source_filter(Some(item), Some(expected)) {
+                    SimplifiedFilter::Nothing => return SimplifiedFilter::Nothing,
+                    SimplifiedFilter::Everything => {}
+                    SimplifiedFilter::Remaining(rem) => kept.push(rem),
+                }
+            }
+            match kept.len() {
+                0 => SimplifiedFilter::Everything,
+                1 => SimplifiedFilter::Remaining(kept.pop().expect("single filter")),
+                _ => SimplifiedFilter::Remaining(Filter::And(kept)),
+            }
+        }
+        other => SimplifiedFilter::Remaining(other.clone()),
+    }
+}
 
 pub(super) struct LanceDbInner {
     conn: Connection,
@@ -65,14 +119,16 @@ impl LanceDbInner {
                 .execute()
                 .await
                 .map_err(to_store_error)?;
-            if Self::needs_migration(&table).await? {
+            if Self::needs_legacy_migration(&table).await? {
                 if read_only {
                     return Err(MinSyncError::VectorStore(
                         "index predates sparse retrieval — run `minsync sync` once to migrate"
                             .into(),
                     ));
                 }
-                Self::migrate(&table).await?;
+                Self::migrate(&table, &PathBuf::from(uri)).await?;
+            } else if !read_only && Self::needs_bm25_migration(&table).await? {
+                Self::migrate(&table, &PathBuf::from(uri)).await?;
             }
             validate_schema(&table.schema().await.map_err(to_store_error)?, dim)?;
             table
@@ -95,7 +151,7 @@ impl LanceDbInner {
         })
     }
 
-    async fn needs_migration(table: &Table) -> Result<bool> {
+    async fn needs_legacy_migration(table: &Table) -> Result<bool> {
         let schema = table.schema().await.map_err(to_store_error)?;
         Ok(schema.field_with_name("lexical_text").is_ok()
             || sparse_fields()
@@ -103,7 +159,12 @@ impl LanceDbInner {
                 .any(|field| schema.field_with_name(field.name()).is_err()))
     }
 
-    async fn migrate(table: &Table) -> Result<()> {
+    async fn needs_bm25_migration(table: &Table) -> Result<bool> {
+        let schema = table.schema().await.map_err(to_store_error)?;
+        Ok(schema.field_with_name(BM25_TOKENS_COLUMN).is_err())
+    }
+
+    async fn migrate(table: &Table, store_dir: &std::path::Path) -> Result<()> {
         let indices = table.list_indices().await.map_err(to_store_error)?;
         for index in indices
             .iter()
@@ -115,10 +176,14 @@ impl LanceDbInner {
                 .map_err(to_store_error)?;
         }
         let schema = table.schema().await.map_err(to_store_error)?;
-        let missing: Vec<_> = sparse_fields()
+        let mut missing: Vec<_> = sparse_fields()
             .into_iter()
             .filter(|field| schema.field_with_name(field.name()).is_err())
             .collect();
+        let adding_bm25 = schema.field_with_name(BM25_TOKENS_COLUMN).is_err();
+        if adding_bm25 {
+            missing.push(bm25_tokens_field());
+        }
         if !missing.is_empty() {
             table
                 .add_columns(
@@ -127,6 +192,9 @@ impl LanceDbInner {
                 )
                 .await
                 .map_err(to_store_error)?;
+        }
+        if adding_bm25 {
+            let _ = std::fs::remove_file(store_dir.join(BM25_META_FILE));
         }
         if schema.field_with_name("lexical_text").is_ok() {
             table
@@ -137,12 +205,24 @@ impl LanceDbInner {
         Ok(())
     }
 
+    fn bm25_tokens_language(&self) -> Option<&str> {
+        self.indexing
+            .bm25_inverted_index
+            .then_some(self.indexing.bm25_language.as_str())
+    }
+
     pub(super) async fn upsert(&self, docs: Vec<Document>) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
         }
+        let bm25_lang = self.bm25_tokens_language();
+        if bm25_lang.is_none() {
+            self.remove_bm25_meta();
+        } else {
+            self.record_inserted_sources(&docs)?;
+        }
         let docs = dedupe_documents(docs);
-        let batch = docs_to_batch(&docs, self.dim)?;
+        let batch = docs_to_batch(&docs, self.dim, bm25_lang)?;
         self.merge_by_id(batch, true).await
     }
 
@@ -150,8 +230,14 @@ impl LanceDbInner {
         if docs.is_empty() {
             return Ok(());
         }
+        let bm25_lang = self.bm25_tokens_language();
+        if bm25_lang.is_none() {
+            self.remove_bm25_meta();
+        } else {
+            self.record_inserted_sources(&docs)?;
+        }
         let docs = dedupe_documents(docs);
-        let batch = docs_to_batch(&docs, self.dim)?;
+        let batch = docs_to_batch(&docs, self.dim, bm25_lang)?;
         self.table
             .add(batch)
             .execute()
@@ -564,16 +650,15 @@ impl LanceDbInner {
         if query_tokens.is_empty() {
             return Ok(Vec::new());
         }
-        let ranked = match self
-            .bm25_ranked_from_index(&language, &query_tokens, filter.as_ref(), topk)
+        if let Some(hits) = self
+            .bm25_hits_from_fts(&language, &query_tokens, filter.as_ref(), topk)
             .await?
         {
-            Some(ranked) => ranked,
-            None => {
-                self.bm25_ranked_by_scan(&language, &query_tokens, filter.as_ref(), topk)
-                    .await?
-            }
-        };
+            return Ok(hits);
+        }
+        let ranked = self
+            .bm25_ranked_by_scan(&language, &query_tokens, filter.as_ref(), topk)
+            .await?;
         if ranked.is_empty() {
             return Ok(Vec::new());
         }
@@ -611,34 +696,156 @@ impl LanceDbInner {
             .collect())
     }
 
-    async fn bm25_ranked_from_index(
+    fn bm25_meta_path(&self) -> PathBuf {
+        self.store_dir.join(BM25_META_FILE)
+    }
+
+    fn read_bm25_meta(&self) -> Option<Bm25FtsMeta> {
+        let content = std::fs::read_to_string(self.bm25_meta_path()).ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    fn write_bm25_meta(&self, meta: &Bm25FtsMeta) -> Result<()> {
+        let path = self.bm25_meta_path();
+        let bytes = serde_json::to_vec(meta).map_err(to_store_error)?;
+        let tmp = self
+            .store_dir
+            .join(format!(".{BM25_META_FILE}-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, &bytes).map_err(to_store_error)?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&path, &bytes).map_err(to_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn remove_bm25_meta(&self) {
+        let _ = std::fs::remove_file(self.bm25_meta_path());
+    }
+
+    fn record_inserted_sources(&self, docs: &[Document]) -> Result<()> {
+        let Some(mut meta) = self.read_bm25_meta() else {
+            return Ok(());
+        };
+        let Some(expected) = meta.single_source_id.as_deref() else {
+            return Ok(());
+        };
+        if docs.iter().any(|doc| doc.source_id != expected) {
+            meta.single_source_id = None;
+            self.write_bm25_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    async fn detect_single_source_id(&self) -> Result<Option<String>> {
+        let mut stream = self
+            .table
+            .query()
+            .select(Select::columns(&["source_id"]))
+            .limit(1)
+            .execute()
+            .await
+            .map_err(to_store_error)?;
+        let mut first: Option<String> = None;
+        while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
+            if batch.num_rows() > 0 {
+                let col = string_col(&batch, "source_id")?;
+                first = Some(col.value(0).to_string());
+                break;
+            }
+        }
+        let Some(source_id) = first else {
+            return Ok(None);
+        };
+        let others = self
+            .table
+            .count_rows(Some(format!(
+                "source_id != '{}'",
+                super::filters::escape_sql_literal(&source_id)
+            )))
+            .await
+            .map_err(to_store_error)?;
+        if others == 0 {
+            Ok(Some(source_id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn bm25_hits_from_fts(
         &self,
         language: &str,
         query_tokens: &[String],
         filter: Option<&Filter>,
         topk: usize,
-    ) -> Result<Option<Vec<(f32, String)>>> {
+    ) -> Result<Option<Vec<QueryHit>>> {
         if !self.indexing.bm25_inverted_index {
             return Ok(None);
         }
-        let Some(file) = bm25_index::open(&self.store_dir) else {
+        let Some(meta) = self.read_bm25_meta() else {
             return Ok(None);
         };
-        let (version, timestamp) = self.table_identity().await?;
-        if !bm25_index::describes(file.meta(), language, version, timestamp) {
+        if meta.language != language {
             return Ok(None);
         }
-        match bm25_index::scope(filter, file.meta()) {
-            Bm25Scope::Unknown => Ok(None),
-            Bm25Scope::Nothing => Ok(Some(Vec::new())),
-            Bm25Scope::Everything => match file.search(query_tokens, topk) {
-                Ok(ranked) => Ok(Some(ranked)),
+        let Some(segments) = bm25_fts_segment_count(&self.table).await? else {
+            return Ok(None);
+        };
+        let effective_filter =
+            match simplify_source_filter(filter, meta.single_source_id.as_deref()) {
+                SimplifiedFilter::Nothing => return Ok(Some(Vec::new())),
+                SimplifiedFilter::Everything => None,
+                SimplifiedFilter::Remaining(rem) => {
+                    if segments > 1 {
+                        return Ok(None);
+                    }
+                    Some(rem)
+                }
+            };
+        let fts = FullTextSearchQuery::new(query_tokens.join(" "))
+            .with_column(BM25_TOKENS_COLUMN.to_string())
+            .map_err(to_store_error)?;
+        let mut query = self
+            .table
+            .query()
+            .full_text_search(fts)
+            .select(Select::columns(&[
+                "id",
+                "path",
+                "heading_path",
+                "chunk_type",
+                "text",
+                "content_hash",
+                SCORE_COLUMN,
+            ]))
+            .limit(topk);
+        if let Some(filter) = effective_filter.as_ref() {
+            query = query.only_if(filter_to_sql(filter)?);
+        }
+        let batches: Vec<RecordBatch> = match query.execute().await {
+            Ok(stream) => match stream.try_collect().await {
+                Ok(batches) => batches,
                 Err(error) => {
-                    tracing::warn!("bm25 inverted index failed, scanning instead: {error}");
-                    Ok(None)
+                    tracing::warn!("bm25 fts query stream failed, scanning instead: {error}");
+                    return Ok(None);
                 }
             },
+            Err(error) => {
+                tracing::warn!("bm25 fts query failed, scanning instead: {error}");
+                return Ok(None);
+            }
+        };
+        let mut hits = Vec::new();
+        for batch in &batches {
+            hits.extend(batch_to_fts_hits(batch)?);
         }
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(topk);
+        Ok(Some(hits))
     }
 
     async fn bm25_ranked_by_scan(
@@ -665,83 +872,77 @@ impl LanceDbInner {
         Ok(score_bm25_scan(query_tokens, &docs, topk))
     }
 
-    async fn bm25_single_source(&self) -> Result<Option<String>> {
-        let mut stream = self
-            .table
-            .query()
-            .select(Select::columns(&["source_id"]))
-            .execute()
-            .await
-            .map_err(to_store_error)?;
-        let mut found: Option<String> = None;
-        while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
-            let sources = string_col(&batch, "source_id")?;
-            for row in 0..batch.num_rows() {
-                let src = sources.value(row);
-                match &found {
-                    None => found = Some(src.to_string()),
-                    Some(first) if first != src => return Ok(None),
-                    Some(_) => {}
-                }
-            }
+    async fn backfill_bm25_tokens(&self, language: &str, only_missing: bool) -> Result<usize> {
+        let mut query = self.table.query().select(Select::columns(&["id", "text"]));
+        if only_missing {
+            query = query.only_if(format!("{BM25_TOKENS_COLUMN} IS NULL"));
         }
-        Ok(found)
-    }
-
-    async fn build_bm25_index(&self) -> Result<bool> {
-        let rows = self.table.count_rows(None).await.map_err(to_store_error)?;
-        if rows < self.indexing.bm25_index_min_rows {
-            bm25_index::remove(&self.store_dir)?;
-            return Ok(false);
-        }
-        let Some(source_id) = self.bm25_single_source().await? else {
-            bm25_index::remove(&self.store_dir)?;
-            return Ok(false);
-        };
-        let language = self.indexing.bm25_language.as_str();
-        crate::bm25::tokenizer::validate_language(language)?;
-        let (version, timestamp) = self.table_identity().await?;
-        if let Some(file) = bm25_index::open(&self.store_dir) {
-            if bm25_index::describes(file.meta(), language, version, timestamp)
-                && file.meta().source_id == source_id
-            {
-                return Ok(true);
-            }
-        }
-        let mut builder = Bm25IndexBuilder::new(
-            &bm25_index::index_path(&self.store_dir),
-            language,
-            version,
-            timestamp,
-        )?;
-        let mut stream = self
-            .table
-            .query()
-            .select(Select::columns(&["id", "source_id", "text"]))
-            .execute()
-            .await
-            .map_err(to_store_error)?;
+        let mut stream = query.execute().await.map_err(to_store_error)?;
+        let mut updated = 0usize;
+        let mut pending: Vec<(String, String)> = Vec::with_capacity(BM25_BACKFILL_BATCH);
         while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
             let ids = string_col(&batch, "id")?;
-            let sources = string_col(&batch, "source_id")?;
             let texts = string_col(&batch, "text")?;
             for row in 0..batch.num_rows() {
                 let tokens = bm25_tokenize(texts.value(row), language)?;
-                builder.add_row(ids.value(row), sources.value(row), &tokens)?;
+                pending.push((ids.value(row).to_string(), tokens.join(" ")));
+                if pending.len() >= BM25_BACKFILL_BATCH {
+                    let merge_batch = bm25_tokens_to_batch(&pending)?;
+                    self.merge_by_id(merge_batch, false).await?;
+                    updated += pending.len();
+                    pending.clear();
+                }
             }
         }
-        Ok(builder.finish()?.is_some())
+        if !pending.is_empty() {
+            let merge_batch = bm25_tokens_to_batch(&pending)?;
+            self.merge_by_id(merge_batch, false).await?;
+            updated += pending.len();
+        }
+        Ok(updated)
     }
 
-    async fn maintain_bm25_index(&self) -> Result<()> {
+    async fn maintain_bm25_index(&self, force_merge: bool) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
         bm25_index::cleanup_interrupted_builds(&self.store_dir)?;
+        bm25_index::remove(&self.store_dir)?;
         if !self.indexing.bm25_inverted_index {
-            return bm25_index::remove(&self.store_dir);
+            drop_bm25_fts_index(&self.table).await?;
+            self.remove_bm25_meta();
+            return Ok(());
         }
-        self.build_bm25_index().await.map(|_| ())
+        let language = self.indexing.bm25_language.as_str();
+        crate::bm25::tokenizer::validate_language(language)?;
+        let stored_meta = self.read_bm25_meta();
+        let single_source_id = match stored_meta.as_ref() {
+            Some(prev) if prev.language == language => prev.single_source_id.clone(),
+            Some(_) => {
+                self.backfill_bm25_tokens(language, false).await?;
+                drop_bm25_fts_index(&self.table).await?;
+                self.detect_single_source_id().await?
+            }
+            None => {
+                self.backfill_bm25_tokens(language, true).await?;
+                self.detect_single_source_id().await?
+            }
+        };
+        let built =
+            maintain_bm25_fts_index(&self.table, self.indexing.bm25_index_min_rows, force_merge)
+                .await?;
+        if built {
+            let next_meta = Bm25FtsMeta {
+                language: language.to_string(),
+                single_source_id,
+            };
+            if stored_meta.as_ref() != Some(&next_meta) {
+                self.write_bm25_meta(&next_meta)?;
+            }
+        } else {
+            self.remove_bm25_meta();
+        }
+        Ok(())
     }
 
     async fn ranked_by_scan(
@@ -968,9 +1169,9 @@ impl LanceDbInner {
         .await?;
         maintain_scalar_indexes(&self.table).await?;
         maintain_index(&self.table, &self.indexing).await?;
+        self.maintain_bm25_index(false).await?;
         self.prune().await?;
-        self.maintain_sparse_index().await?;
-        self.maintain_bm25_index().await
+        self.maintain_sparse_index().await
     }
 
     pub(super) async fn optimize(&self) -> Result<()> {
@@ -983,9 +1184,9 @@ impl LanceDbInner {
             .map_err(to_store_error)?;
         maintain_scalar_indexes(&self.table).await?;
         maintain_index(&self.table, &self.indexing).await?;
+        self.maintain_bm25_index(true).await?;
         self.prune().await?;
-        self.maintain_sparse_index().await?;
-        self.maintain_bm25_index().await
+        self.maintain_sparse_index().await
     }
 
     async fn maintain_sparse_index(&self) -> Result<()> {
@@ -1070,16 +1271,12 @@ impl LanceDbInner {
         if !self.indexing.bm25_inverted_index {
             return Ok(false);
         }
-        let Some(file) = bm25_index::open(&self.store_dir) else {
+        if self.read_bm25_meta().map(|m| m.language).as_deref()
+            != Some(self.indexing.bm25_language.as_str())
+        {
             return Ok(false);
-        };
-        let (version, timestamp) = self.table_identity().await?;
-        Ok(bm25_index::describes(
-            file.meta(),
-            &self.indexing.bm25_language,
-            version,
-            timestamp,
-        ))
+        }
+        bm25_fts_index_ready(&self.table).await
     }
 
     pub(super) async fn doc_count(&self) -> Result<usize> {

@@ -211,13 +211,12 @@ fn bm25_multilingual_search_works_across_en_ko_ja_zh_ar_and_identifiers() {
             "multilingual",
         ],
     );
-    // Force building bm25-index.inv even on a 6-file corpus.
     set_bm25_index_options(root.path(), true, 1);
     run_json(root.path(), cache.path(), &["sync"]);
 
     assert!(
-        root.path().join(".minsync/store/bm25-index.inv").exists(),
-        "bm25-index.inv must be created beside documents.lance"
+        !root.path().join(".minsync/store/bm25-index.inv").exists(),
+        "bm25 index lives natively inside LanceDB FTS without legacy sidecar"
     );
 
     let cases = [
@@ -258,11 +257,23 @@ fn bm25_multilingual_search_works_across_en_ko_ja_zh_ar_and_identifiers() {
             &["query", query, "--mode", "bm25"],
         );
         assert_eq!(res[0]["index_state"]["bm25_indexed"], false);
+        let got = ranked(&res);
         assert_eq!(
-            ranked(&res),
-            *expected_ranking,
-            "bm25-index.inv vs scan mismatch for {query:?}"
+            got.len(),
+            expected_ranking.len(),
+            "hit count mismatch for {query:?}"
         );
+        for ((got_id, got_score), (want_id, want_score)) in got.iter().zip(expected_ranking.iter())
+        {
+            assert_eq!(
+                got_id, want_id,
+                "bm25 fts vs scan doc mismatch for {query:?}"
+            );
+            assert!(
+                (got_score - want_score).abs() < 1e-3,
+                "bm25 fts vs scan score mismatch for {query:?}: {got_score} vs {want_score}"
+            );
+        }
     }
 
     // Switching [bm25].language in config.toml triggers bm25-index.inv rebuild on next sync.
@@ -287,11 +298,10 @@ fn bm25_multilingual_search_works_across_en_ko_ja_zh_ar_and_identifiers() {
 }
 
 #[test]
-fn bm25_inverted_index_lifecycle_edit_delete_and_corruption_recovery() {
+fn bm25_fts_index_lifecycle_incremental_batches_edit_delete_and_optimize() {
     let root = tempfile::tempdir().expect("workspace");
     let cache = tempfile::tempdir().expect("empty cache");
 
-    // 70 files > default bm25_index_min_rows (64), so default config builds bm25-index.inv!
     for i in 0..70 {
         let topic = match i % 5 {
             0 => "quantum lattice cryptography",
@@ -314,28 +324,49 @@ fn bm25_inverted_index_lifecycle_edit_delete_and_corruption_recovery() {
     );
     run_json(root.path(), cache.path(), &["sync"]);
 
-    let inv_path = root.path().join(".minsync/store/bm25-index.inv");
     assert!(
-        inv_path.exists(),
-        "bm25-index.inv built by default at >=64 rows"
+        !root.path().join(".minsync/store/bm25-index.inv").exists(),
+        "legacy bm25-index.inv sidecar must not be written"
     );
 
     let hit = run_json(root.path(), cache.path(), &["query", "tag_42 cryptography"]);
     assert_eq!(hit[0]["path"], "doc-042.md");
     assert_eq!(hit[0]["index_state"]["bm25_indexed"], true);
 
-    // Corrupt bm25-index.inv -> query still returns the exact same answer via scan.
-    let baseline = ranked(&hit);
-    std::fs::write(&inv_path, b"corrupted bm25 bytes").expect("corrupt index");
-    let fallback = run_json(root.path(), cache.path(), &["query", "tag_42 cryptography"]);
-    assert_eq!(fallback[0]["index_state"]["bm25_indexed"], false);
-    assert_eq!(ranked(&fallback), baseline);
+    for batch in 0..4 {
+        for j in 0..5 {
+            let idx = 100 + batch * 10 + j;
+            std::fs::write(
+                root.path().join(format!("inc-{idx}.md")),
+                format!("incremental batch_{batch} marker_{idx} 한국어 증분 색인 테스트\n"),
+            )
+            .expect("write incremental doc");
+        }
+        let inc_sync = run_json(root.path(), cache.path(), &["sync"]);
+        assert_eq!(inc_sync["files_processed"], 5);
+    }
 
-    // `minsync optimize` rebuilds the damaged bm25-index.inv.
+    let inc_hit = run_json(root.path(), cache.path(), &["query", "marker_134 증분"]);
+    assert_eq!(inc_hit[0]["path"], "inc-134.md");
+    assert_eq!(inc_hit[0]["index_state"]["bm25_indexed"], true);
+
+    let orig_hit = run_json(root.path(), cache.path(), &["query", "tag_42 cryptography"]);
+    assert_eq!(orig_hit[0]["path"], "doc-042.md");
+    assert_eq!(orig_hit[0]["index_state"]["bm25_indexed"], true);
+
+    std::fs::remove_file(root.path().join("doc-042.md")).expect("delete doc-042");
+    run_json(root.path(), cache.path(), &["sync"]);
+    let gone = run_json(root.path(), cache.path(), &["query", "tag_42"]);
+    assert!(gone
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|hit| hit["path"] != "doc-042.md"));
+
     run_json(root.path(), cache.path(), &["optimize"]);
-    let repaired = run_json(root.path(), cache.path(), &["query", "tag_42 cryptography"]);
-    assert_eq!(repaired[0]["index_state"]["bm25_indexed"], true);
-    assert_eq!(ranked(&repaired), baseline);
+    let post_opt = run_json(root.path(), cache.path(), &["query", "marker_134 증분"]);
+    assert_eq!(post_opt[0]["path"], "inc-134.md");
+    assert_eq!(post_opt[0]["index_state"]["bm25_indexed"], true);
 }
 
 /// Deterministic 4-dim TEI mock embedder so we can run real Dense + real SPLADE
@@ -422,9 +453,8 @@ async fn all_three_retrievers_dense_splade_and_bm25_run_simultaneously_for_ltr()
     assert_eq!(sync["sparse_encoded"], 3);
     assert_eq!(sync["partial"], false);
 
-    // BOTH sidecar inverted indexes exist simultaneously beside documents.lance!
     assert!(root.path().join(".minsync/store/sparse-index.inv").exists());
-    assert!(root.path().join(".minsync/store/bm25-index.inv").exists());
+    assert!(!root.path().join(".minsync/store/bm25-index.inv").exists());
 
     let query = "semantic_alpha w1 w2 환불";
 

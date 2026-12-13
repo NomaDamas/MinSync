@@ -1,7 +1,8 @@
 use super::{
-    to_store_error, DISTANCE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN,
-    SPARSE_VALUES_COLUMN, VECTOR_COLUMN,
+    to_store_error, BM25_TOKENS_COLUMN, DISTANCE_COLUMN, SCORE_COLUMN, SPARSE_INDICES_COLUMN,
+    SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, VECTOR_COLUMN,
 };
+use crate::bm25::tokenizer::tokenize as bm25_tokenize;
 use crate::error::{MinSyncError, Result};
 use crate::sparse::SparseVector;
 use crate::vectorstore::{Document, DocumentUpdate, QueryHit};
@@ -31,6 +32,10 @@ pub(super) fn sparse_fields() -> Vec<Field> {
     ]
 }
 
+pub(super) fn bm25_tokens_field() -> Field {
+    Field::new(BM25_TOKENS_COLUMN, DataType::Utf8, true)
+}
+
 pub(super) fn schema(dim: usize) -> Result<SchemaRef> {
     validate_dimension(dim)?;
     let mut fields = vec![
@@ -53,6 +58,7 @@ pub(super) fn schema(dim: usize) -> Result<SchemaRef> {
         Field::new("seen_token", DataType::Utf8, false),
     ];
     fields.extend(sparse_fields());
+    fields.push(bm25_tokens_field());
     Ok(Arc::new(Schema::new(fields)))
 }
 
@@ -67,6 +73,13 @@ pub(super) fn validate_schema(schema: &SchemaRef, dim: usize) -> Result<()> {
                 "LanceDB column {} must be {}",
                 expected.name(),
                 expected.data_type()
+            )));
+        }
+    }
+    if let Ok(actual) = schema.field_with_name(BM25_TOKENS_COLUMN) {
+        if actual.data_type() != &DataType::Utf8 {
+            return Err(MinSyncError::VectorStore(format!(
+                "LanceDB column {BM25_TOKENS_COLUMN} must be Utf8"
             )));
         }
     }
@@ -99,7 +112,11 @@ pub(super) fn validate_schema(schema: &SchemaRef, dim: usize) -> Result<()> {
     }
 }
 
-pub(super) fn docs_to_batch(docs: &[Document], dim: usize) -> Result<RecordBatch> {
+pub(super) fn docs_to_batch(
+    docs: &[Document],
+    dim: usize,
+    bm25_language: Option<&str>,
+) -> Result<RecordBatch> {
     for doc in docs {
         validate_vector(
             &doc.embedding,
@@ -115,6 +132,18 @@ pub(super) fn docs_to_batch(docs: &[Document], dim: usize) -> Result<RecordBatch
     );
     let strings = |column: fn(&Document) -> &str| -> ArrayRef {
         Arc::new(StringArray::from_iter_values(docs.iter().map(column)))
+    };
+
+    let bm25_tokens: ArrayRef = match bm25_language {
+        Some(language) => {
+            let mut builder = StringBuilder::new();
+            for doc in docs {
+                let tokens = bm25_tokenize(&doc.text, language)?;
+                builder.append_value(tokens.join(" "));
+            }
+            Arc::new(builder.finish())
+        }
+        None => new_null_array(&DataType::Utf8, docs.len()),
     };
 
     let mut columns: Vec<ArrayRef> = vec![
@@ -134,7 +163,27 @@ pub(super) fn docs_to_batch(docs: &[Document], dim: usize) -> Result<RecordBatch
             .iter()
             .map(|field| new_null_array(field.data_type(), docs.len())),
     );
+    columns.push(bm25_tokens);
     RecordBatch::try_new(schema(dim)?, columns).map_err(to_store_error)
+}
+
+pub(super) fn bm25_tokens_to_batch(rows: &[(String, String)]) -> Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        bm25_tokens_field(),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(id, _)| id.as_str()),
+            )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|(_, tokens)| tokens.as_str()),
+            )),
+        ],
+    )
+    .map_err(to_store_error)
 }
 
 pub(super) fn sparse_rows_to_batch(
@@ -481,6 +530,42 @@ pub(super) fn batch_to_scored_hits(
         .collect())
 }
 
+pub(super) fn batch_to_fts_hits(batch: &RecordBatch) -> Result<Vec<QueryHit>> {
+    let ids = string_col(batch, "id")?;
+    let paths = string_col(batch, "path")?;
+    let headings = string_col(batch, "heading_path")?;
+    let chunk_types = string_col(batch, "chunk_type")?;
+    let texts = string_col(batch, "text")?;
+    let hashes = string_col(batch, "content_hash")?;
+    let scores = batch
+        .column_by_name(SCORE_COLUMN)
+        .ok_or_else(|| missing_column(SCORE_COLUMN))?
+        .as_primitive_opt::<Float32Type>()
+        .ok_or_else(|| {
+            MinSyncError::VectorStore(format!("column {SCORE_COLUMN} has unexpected type"))
+        })?;
+    let mut hits = Vec::with_capacity(batch.num_rows());
+    for row in 0..batch.num_rows() {
+        if scores.is_null(row) {
+            continue;
+        }
+        let score = scores.value(row);
+        if !score.is_finite() || score <= 0.0 {
+            continue;
+        }
+        hits.push(QueryHit {
+            doc_id: ids.value(row).to_string(),
+            path: paths.value(row).to_string(),
+            heading_path: headings.value(row).to_string(),
+            chunk_type: chunk_types.value(row).to_string(),
+            text: texts.value(row).to_string(),
+            score,
+            content_hash: hashes.value(row).to_string(),
+        });
+    }
+    Ok(hits)
+}
+
 pub(super) fn dedupe_documents(docs: Vec<Document>) -> Vec<Document> {
     let mut last_by_id = HashMap::new();
     for (index, doc) in docs.iter().enumerate() {
@@ -552,7 +637,7 @@ mod tests {
     fn test_docs_to_batch_roundtrip() {
         let docs = vec![doc("a", vec![1.0, 0.0]), doc("b", vec![0.5, 0.5])];
 
-        let batch = docs_to_batch(&docs, 2).expect("convert to batch");
+        let batch = docs_to_batch(&docs, 2, Some("multilingual")).expect("convert to batch");
         let roundtripped = batch_to_documents(&batch).expect("convert back");
 
         assert_eq!(roundtripped.len(), docs.len());
@@ -574,7 +659,7 @@ mod tests {
     fn test_docs_to_batch_rejects_wrong_dimension() {
         let docs = vec![doc("a", vec![1.0, 0.0, 0.0])];
 
-        assert!(docs_to_batch(&docs, 2).is_err());
+        assert!(docs_to_batch(&docs, 2, Some("multilingual")).is_err());
     }
 
     #[test]
