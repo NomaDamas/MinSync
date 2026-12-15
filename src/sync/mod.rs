@@ -789,7 +789,11 @@ impl MinSync {
                 store.delete_by_filter(&sweep_filter(&sync_token, &result.files_failed))?;
         }
 
-        store.flush()?;
+        if self.sparse.is_some() {
+            store.checkpoint()?;
+        } else {
+            store.flush()?;
+        }
 
         let dense_failures = result.files_failed.len();
         let mut sparse_complete = true;

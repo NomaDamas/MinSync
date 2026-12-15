@@ -1,6 +1,6 @@
-use super::{to_store_error, DISTANCE_TYPE, VECTOR_COLUMN};
+use super::{to_store_error, BM25_TOKENS_COLUMN, DISTANCE_TYPE, VECTOR_COLUMN};
 use crate::error::{MinSyncError, Result};
-use lancedb::index::scalar::BTreeIndexBuilder;
+use lancedb::index::scalar::{BTreeIndexBuilder, FtsIndexBuilder};
 use lancedb::index::vector::IvfHnswSqIndexBuilder;
 use lancedb::index::Index;
 use lancedb::table::{CompactionOptions, OptimizeAction, OptimizeOptions};
@@ -10,6 +10,9 @@ pub(super) const DEFAULT_INDEX_BUILD_THRESHOLD: usize = 256;
 pub(super) const DEFAULT_INDEX_OPTIMIZE_DELTA_THRESHOLD: usize = 10_000;
 pub(super) const DEFAULT_COMPACT_FRAGMENT_THRESHOLD: usize = 64;
 pub(super) const DEFAULT_COMPACT_TARGET_ROWS: usize = 16_384;
+pub(super) const DEFAULT_BM25_FTS_MEMORY_LIMIT_MB: u64 = 256;
+pub(super) const DEFAULT_BM25_FTS_NUM_WORKERS: usize = 2;
+pub(super) const DEFAULT_BM25_FTS_MAX_SEGMENTS: u32 = 32;
 
 const SCALAR_INDEX_COLUMNS: &[&str] = &["id", "path"];
 
@@ -210,8 +213,10 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
                 .map(|stats| stats.num_unindexed_rows)
                 .unwrap_or(0);
             if unindexed >= indexing.index_optimize_delta_threshold {
+                let mut options = OptimizeOptions::default();
+                options.index_names = Some(vec![index.name]);
                 table
-                    .optimize(OptimizeAction::Index(OptimizeOptions::default()))
+                    .optimize(OptimizeAction::Index(options))
                     .await
                     .map_err(to_store_error)?;
             }
@@ -220,9 +225,130 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
     Ok(())
 }
 
-/// IVF-HNSW-SQ index pinned to [`DISTANCE_TYPE`]. The metric is set
-/// explicitly because the builder defaults to L2, which would silently
-/// mismatch the Cosine queries this store issues.
+fn bm25_fts_index() -> Index {
+    Index::FTS(
+        FtsIndexBuilder::default()
+            .base_tokenizer("whitespace".to_string())
+            .with_position(false)
+            .max_token_length(None)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false)
+            .ascii_folding(false)
+            .memory_limit_mb(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB)
+            .num_workers(DEFAULT_BM25_FTS_NUM_WORKERS),
+    )
+}
+
+pub(super) async fn drop_bm25_fts_index(table: &Table) -> Result<()> {
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    for index in indices.into_iter().filter(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    }) {
+        table
+            .drop_index(&index.name)
+            .await
+            .map_err(to_store_error)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn maintain_bm25_fts_index(
+    table: &Table,
+    min_rows: usize,
+    force_merge: bool,
+) -> Result<bool> {
+    let rows = table.count_rows(None).await.map_err(to_store_error)?;
+    if rows < min_rows {
+        drop_bm25_fts_index(table).await?;
+        return Ok(false);
+    }
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    let existing = indices.into_iter().find(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    });
+    match existing {
+        None => {
+            table
+                .create_index(&[BM25_TOKENS_COLUMN], bm25_fts_index())
+                .execute()
+                .await
+                .map_err(to_store_error)?;
+            Ok(true)
+        }
+        Some(index) => {
+            let stats = table
+                .index_stats(&index.name)
+                .await
+                .map_err(to_store_error)?;
+            let unindexed = stats.as_ref().map(|s| s.num_unindexed_rows).unwrap_or(0);
+            let segments = stats.and_then(|s| s.num_indices).unwrap_or(1);
+            if force_merge && (unindexed > 0 || segments > 1) {
+                let mut options = OptimizeOptions::merge(segments as usize);
+                options.index_names = Some(vec![index.name]);
+                table
+                    .optimize(OptimizeAction::Index(options))
+                    .await
+                    .map_err(to_store_error)?;
+            } else if unindexed > 0 {
+                let mut options = if segments >= DEFAULT_BM25_FTS_MAX_SEGMENTS {
+                    OptimizeOptions::merge(segments as usize)
+                } else {
+                    OptimizeOptions::append()
+                };
+                options.index_names = Some(vec![index.name]);
+                table
+                    .optimize(OptimizeAction::Index(options))
+                    .await
+                    .map_err(to_store_error)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+pub(super) async fn bm25_fts_segment_count(table: &Table) -> Result<Option<u32>> {
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    let Some(index) = indices.into_iter().find(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    }) else {
+        return Ok(None);
+    };
+    let stats = table
+        .index_stats(&index.name)
+        .await
+        .map_err(to_store_error)?;
+    Ok(Some(stats.and_then(|s| s.num_indices).unwrap_or(1)))
+}
+
+pub(super) async fn bm25_fts_index_ready(table: &Table) -> Result<bool> {
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    let Some(index) = indices.into_iter().find(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    }) else {
+        return Ok(false);
+    };
+    let stats = table
+        .index_stats(&index.name)
+        .await
+        .map_err(to_store_error)?;
+    Ok(stats
+        .map(|s| s.num_indexed_rows > 0 && s.num_unindexed_rows == 0)
+        .unwrap_or(false))
+}
+
 fn vector_index() -> Index {
     Index::IvfHnswSq(IvfHnswSqIndexBuilder::default().distance_type(DISTANCE_TYPE))
 }

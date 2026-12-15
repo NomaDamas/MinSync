@@ -363,7 +363,7 @@ fn a_reader_opened_beside_a_writer_never_returns_a_newer_or_older_answer() {
 }
 
 #[test]
-fn bm25_inverted_index_coexists_with_sparse_and_matches_scan_bit_for_bit() {
+fn bm25_fts_index_coexists_with_sparse_and_matches_scan() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut store = LanceDbStore::open_with_indexing(
         dir.path(),
@@ -412,12 +412,17 @@ fn bm25_inverted_index_coexists_with_sparse_and_matches_scan_bit_for_bit() {
         .map(|(i, d)| (d.id.clone(), sv(&[((i % 10 + 1) as u32, 1.5)])))
         .collect();
     store.set_sparse("m", &sparse_rows).expect("set sparse");
-    store.flush().expect("flush builds both sidecars");
+    store.flush().expect("flush builds both indexes");
 
     assert!(store.sparse_index_ready().expect("sparse ready"));
     assert!(store.bm25_index_ready().expect("bm25 ready"));
     assert!(dir.path().join("sparse-index.inv").exists());
-    assert!(dir.path().join("bm25-index.inv").exists());
+    assert!(!dir.path().join("bm25-index.inv").exists());
+    assert!(store
+        .index_names()
+        .expect("index names")
+        .iter()
+        .any(|name| name.contains(BM25_TOKENS_COLUMN)));
 
     let state = store.index_state().expect("index state");
     assert!(state.sparse_indexed);
@@ -453,18 +458,202 @@ fn bm25_inverted_index_coexists_with_sparse_and_matches_scan_bit_for_bit() {
             .expect("scan bm25");
         assert!(!indexed.is_empty(), "expected hits for {query_text:?}");
         assert_eq!(
-            ranked(&indexed),
-            ranked(&scanned),
-            "bm25 index vs scan mismatch for {query_text:?}"
+            indexed.len(),
+            scanned.len(),
+            "hit count mismatch for {query_text:?}"
         );
+        assert_eq!(
+            indexed[0].doc_id, scanned[0].doc_id,
+            "bm25 top-1 mismatch for {query_text:?}"
+        );
+        for (a, b) in indexed.iter().zip(scanned.iter()) {
+            assert!(
+                (a.score - b.score).abs() < 1e-3,
+                "bm25 score mismatch for {query_text:?} ({} vs {}): fts={} scan={}",
+                a.doc_id,
+                b.doc_id,
+                a.score,
+                b.score
+            );
+        }
     }
 
-    std::fs::write(dir.path().join("bm25-index.inv"), b"corrupt!").expect("corrupt sidecar");
-    assert!(!store.bm25_index_ready().expect("corrupt not ready"));
-    let fallback = store
-        .query_bm25("환불 정책", "multilingual", Some(&src_filter), 5)
-        .expect("fallback scan");
-    assert!(!fallback.is_empty());
-    store.optimize().expect("optimize repairs bm25 sidecar");
-    assert!(store.bm25_index_ready().expect("repaired"));
+    let path_filter = Filter::And(vec![
+        src_filter.clone(),
+        Filter::Eq("path".into(), "doc-en-42.md".into()),
+    ]);
+    let filtered = store
+        .query_bm25("Rust BM25", "multilingual", Some(&path_filter), 5)
+        .expect("filtered bm25");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].doc_id, "bm-0042");
+
+    let mut disabled = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            bm25_inverted_index: false,
+            bm25_language: "multilingual".to_string(),
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open disabled");
+    disabled.flush().expect("flush drops fts index");
+    assert!(!disabled
+        .index_names()
+        .expect("index names")
+        .iter()
+        .any(|name| name.contains(BM25_TOKENS_COLUMN)));
+    assert!(!disabled.bm25_index_ready().expect("not ready"));
+}
+
+#[test]
+fn bm25_fts_appends_incrementally_across_batches_and_merges_on_optimize() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            bm25_index_min_rows: 1,
+            bm25_language: "multilingual".to_string(),
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open store");
+
+    for batch_idx in 0..10 {
+        let mut docs = Vec::new();
+        for i in 0..8 {
+            let id = format!("b{batch_idx:02}-{i:02}");
+            docs.push(Document {
+                id: id.clone(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                text: format!("batch{batch_idx} marker{batch_idx}x{i} 환불정책 시스템 검색 테스트"),
+                source_id: "source-1".to_string(),
+                path: format!("b{batch_idx:02}/f{i:02}.md"),
+                chunk_schema_id: "schema-1".to_string(),
+                chunk_type: "text".to_string(),
+                heading_path: String::new(),
+                content_hash: format!("hash-{id}"),
+                seen_token: "t".to_string(),
+            });
+        }
+        store.upsert(&docs).expect("upsert batch");
+        store.flush().expect("incremental flush");
+        assert!(store.bm25_index_ready().expect("ready after batch"));
+    }
+
+    let src_filter = Filter::Eq("source_id".into(), "source-1".into());
+    let first_hit = store
+        .query_bm25("marker0x0", "multilingual", Some(&src_filter), 5)
+        .expect("query earliest batch");
+    assert_eq!(first_hit.len(), 1);
+    assert_eq!(first_hit[0].doc_id, "b00-00");
+
+    let last_hit = store
+        .query_bm25("marker9x7", "multilingual", Some(&src_filter), 5)
+        .expect("query latest batch");
+    assert_eq!(last_hit.len(), 1);
+    assert_eq!(last_hit[0].doc_id, "b09-07");
+
+    let other_source = Filter::Eq("source_id".into(), "other-source".into());
+    let none_hit = store
+        .query_bm25("marker9x7", "multilingual", Some(&other_source), 5)
+        .expect("query non-matching source");
+    assert!(none_hit.is_empty());
+
+    let path_filter = Filter::And(vec![
+        src_filter.clone(),
+        Filter::Eq("path".into(), "b09/f07.md".into()),
+    ]);
+    let path_hit = store
+        .query_bm25("환불", "multilingual", Some(&path_filter), 5)
+        .expect("query latest batch with path filter");
+    assert_eq!(path_hit.len(), 1);
+    assert_eq!(path_hit[0].doc_id, "b09-07");
+
+    store
+        .delete_by_filter(&Filter::Eq("id".into(), "b00-00".into()))
+        .expect("delete doc");
+    let after_delete = store
+        .query_bm25("marker0x0", "multilingual", Some(&src_filter), 5)
+        .expect("query deleted");
+    assert!(after_delete.is_empty());
+
+    store.optimize().expect("optimize merges delta segments");
+    assert!(store.bm25_index_ready().expect("ready after optimize"));
+    let post_opt = store
+        .query_bm25("marker9x7 환불", "multilingual", Some(&src_filter), 5)
+        .expect("query after optimize");
+    assert_eq!(post_opt[0].doc_id, "b09-07");
+}
+
+#[test]
+fn legacy_bm25_sidecar_is_removed_and_backfilled_to_lancedb_fts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut legacy = LanceDbStore::open_with_indexing(
+            dir.path(),
+            4,
+            IndexingConfig {
+                bm25_inverted_index: false,
+                bm25_index_min_rows: 1,
+                bm25_language: "multilingual".to_string(),
+                ..IndexingConfig::default()
+            },
+        )
+        .expect("open legacy");
+        let docs = vec![
+            Document {
+                id: "old-1".to_string(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                text: "환불정책과배송안내입니다".to_string(),
+                source_id: "source-1".to_string(),
+                path: "old-1.md".to_string(),
+                chunk_schema_id: "schema-1".to_string(),
+                chunk_type: "text".to_string(),
+                heading_path: String::new(),
+                content_hash: "h1".to_string(),
+                seen_token: "t".to_string(),
+            },
+            Document {
+                id: "old-2".to_string(),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                text: "Rust inverted index architecture".to_string(),
+                source_id: "source-1".to_string(),
+                path: "old-2.md".to_string(),
+                chunk_schema_id: "schema-1".to_string(),
+                chunk_type: "text".to_string(),
+                heading_path: String::new(),
+                content_hash: "h2".to_string(),
+                seen_token: "t".to_string(),
+            },
+        ];
+        legacy.upsert(&docs).expect("upsert without tokens");
+        legacy.flush().expect("flush legacy");
+    }
+    let legacy_sidecar = dir.path().join("bm25-index.inv");
+    std::fs::write(&legacy_sidecar, b"legacy bm25 bytes").expect("write fake sidecar");
+
+    let mut upgraded = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            bm25_inverted_index: true,
+            bm25_index_min_rows: 1,
+            bm25_language: "multilingual".to_string(),
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open upgraded");
+    assert!(!upgraded.bm25_index_ready().expect("not ready before flush"));
+    upgraded.flush().expect("flush backfills and builds fts");
+
+    assert!(!legacy_sidecar.exists());
+    assert!(upgraded.bm25_index_ready().expect("ready after flush"));
+    let hit = upgraded
+        .query_bm25("환불 정책", "multilingual", None, 5)
+        .expect("query migrated ko");
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].doc_id, "old-1");
 }
