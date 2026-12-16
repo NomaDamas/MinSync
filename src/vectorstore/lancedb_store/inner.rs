@@ -187,10 +187,9 @@ impl LanceDbInner {
         }
         if !missing.is_empty() {
             table
-                .add_columns(
-                    NewColumnTransform::AllNulls(Arc::new(Schema::new(missing))),
-                    None,
-                )
+                .add_columns()
+                .transform(NewColumnTransform::AllNulls(Arc::new(Schema::new(missing))))
+                .execute()
                 .await
                 .map_err(to_store_error)?;
         }
