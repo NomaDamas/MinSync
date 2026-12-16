@@ -204,8 +204,10 @@ fn finalize_index_file(
         return Err(corrupt("the index was not written completely"));
     }
     temp.as_file().sync_all()?;
-    temp.persist(final_path)
-        .map_err(|error| MinSyncError::Io(error.error))?;
+    crate::incremental::fsio::persist_with_retry(temp, final_path)?;
+    if let Some(parent) = final_path.parent() {
+        crate::incremental::fsio::sync_dir(parent);
+    }
     Ok(IndexStats {
         rows,
         postings: postings_total,
@@ -722,7 +724,7 @@ pub struct InvertedFile {
 
 impl InvertedFile {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::incremental::fsio::open_with_retry(path)?;
         let length = file.metadata()?.len();
         if length < FOOTER_LEN as u64 {
             return Err(corrupt("file shorter than its trailer"));

@@ -1,4 +1,4 @@
-mod fsio;
+pub(crate) mod fsio;
 pub mod item;
 pub mod journal;
 pub mod plan;

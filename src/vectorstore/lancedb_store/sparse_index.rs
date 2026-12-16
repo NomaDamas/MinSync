@@ -225,7 +225,7 @@ pub(super) fn cleanup_orphans(store_dir: &Path, active: Option<&SparseManifest>)
 }
 
 pub(super) fn read_manifest(store_dir: &Path) -> Option<SparseManifest> {
-    let bytes = std::fs::read(manifest_path(store_dir)).ok()?;
+    let bytes = crate::incremental::fsio::read_with_retry(&manifest_path(store_dir)).ok()?;
     let manifest: SparseManifest = serde_json::from_slice(&bytes).ok()?;
     if manifest.version != MANIFEST_VERSION {
         return None;
@@ -244,8 +244,8 @@ pub(super) fn commit_manifest(store_dir: &Path, manifest: &SparseManifest) -> Re
         .tempfile_in(&dir)?;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(manifest_path(store_dir))
-        .map_err(|error| MinSyncError::Io(error.error))?;
+    crate::incremental::fsio::persist_with_retry(temp, &manifest_path(store_dir))?;
+    crate::incremental::fsio::sync_dir(&dir);
     Ok(())
 }
 
