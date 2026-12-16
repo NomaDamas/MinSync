@@ -1,5 +1,5 @@
 use crate::chunker::heading::{HeadingContext, Measure};
-use crate::chunker::Chunker;
+use crate::chunker::{is_table_line, is_table_separator, min_table_row_budget, Chunker};
 use crate::config::{Config, DEFAULT_SPARSE_MAX_LENGTH};
 use crate::embedder::context_limit::budget;
 use crate::error::Result;
@@ -162,37 +162,87 @@ impl Chunker for LineCdcChunker {
 
             let role = match table {
                 _ if !is_table_line(line) => Role::Text,
-                Table::None if !tail_blank && next.is_some_and(is_table_separator) => Role::Header,
-                Table::Header(start) if is_table_separator(line) => {
-                    let header = &text[start..group.end];
-                    table = Table::Rows(header, count(header));
-                    Role::Separator
-                }
+                Table::Header(_, _) if is_table_separator(line) => Role::Separator,
+                _ if !tail_blank && next.is_some_and(is_table_separator) => Role::Header,
                 _ => Role::Row,
             };
-            if role == Role::Header {
-                table = Table::Header(group.start);
-                let first_rows: usize = groups[index..groups.len().min(index + 3)]
-                    .iter()
-                    .map(|group| count(&text[group.start..group.end]))
-                    .sum();
-                builder.make_room(first_rows);
-            }
-            let header = match (role, table) {
-                (Role::Row, Table::Rows(header, tokens)) => Some((header, tokens)),
-                _ => None,
-            };
-
             let body = &text[group.start..group.end];
             let tokens = count(body);
-            builder.push_group(body, group.start, tokens, header);
-            if matches!(role, Role::Text | Role::Row) {
-                builder.maybe_cut(line, tokens, weight(line, tail_blank, next));
-            }
-            if role == Role::Text || tail_blank {
-                table = Table::None;
+
+            match role {
+                Role::Text => {
+                    finish_table(&mut table, text, count, &mut builder);
+                    builder.push_group(body, group.start, tokens, None);
+                    builder.maybe_cut(line, tokens, weight(line, tail_blank, next));
+                }
+                Role::Header => {
+                    if matches!(table, Table::None) {
+                        builder.emit();
+                    } else {
+                        finish_table(&mut table, text, count, &mut builder);
+                    }
+                    table = Table::Header(group.start, group.end);
+                }
+                Role::Separator => {
+                    if let Table::Header(start, _) = table {
+                        let header = &text[start..group.end];
+                        table = Table::Rows {
+                            start,
+                            header,
+                            tokens: count(header),
+                            emitted_row: false,
+                        };
+                        if tail_blank {
+                            finish_table(&mut table, text, count, &mut builder);
+                        }
+                    }
+                }
+                Role::Row => match table {
+                    Table::Rows {
+                        start,
+                        header,
+                        tokens: header_tokens,
+                        ref mut emitted_row,
+                    } => {
+                        if header_tokens <= builder.max_table_header_tokens() {
+                            *emitted_row = true;
+                            builder.push_group(
+                                body,
+                                group.start,
+                                tokens,
+                                Some((header, header_tokens)),
+                            );
+                            builder.maybe_cut_table(
+                                line,
+                                tokens,
+                                weight(line, tail_blank, next),
+                                header_tokens,
+                            );
+                        } else {
+                            if !*emitted_row {
+                                *emitted_row = true;
+                                builder.push_group(header, start, header_tokens, None);
+                            }
+                            builder.push_group(body, group.start, tokens, None);
+                            builder.maybe_cut(line, tokens, weight(line, tail_blank, next));
+                        }
+                        if tail_blank {
+                            finish_table(&mut table, text, count, &mut builder);
+                        }
+                    }
+                    Table::None => {
+                        builder.push_group(body, group.start, tokens, None);
+                        builder.maybe_cut(line, tokens, weight(line, tail_blank, next));
+                    }
+                    Table::Header(_, _) => {
+                        finish_table(&mut table, text, count, &mut builder);
+                        builder.push_group(body, group.start, tokens, None);
+                        builder.maybe_cut(line, tokens, weight(line, tail_blank, next));
+                    }
+                },
             }
         }
+        finish_table(&mut table, text, count, &mut builder);
         let chunks = builder
             .finish()
             .into_iter()
@@ -250,8 +300,40 @@ enum Role {
 #[derive(Clone, Copy)]
 enum Table<'a> {
     None,
-    Header(usize),
-    Rows(&'a str, usize),
+    Header(usize, usize),
+    Rows {
+        start: usize,
+        header: &'a str,
+        tokens: usize,
+        emitted_row: bool,
+    },
+}
+
+fn finish_table<'a>(
+    table: &mut Table<'a>,
+    source: &'a str,
+    count: impl Fn(&str) -> usize,
+    builder: &mut Builder,
+) {
+    match std::mem::replace(table, Table::None) {
+        Table::None => {}
+        Table::Header(start, end) => {
+            let body = &source[start..end];
+            builder.push_group(body, start, count(body), None);
+            builder.emit();
+        }
+        Table::Rows {
+            start,
+            header,
+            tokens,
+            emitted_row,
+        } => {
+            if !emitted_row {
+                builder.push_group(header, start, tokens, None);
+            }
+            builder.emit();
+        }
+    }
 }
 
 fn weight(line: &str, tail_blank: bool, next: Option<&str>) -> u64 {
@@ -325,22 +407,6 @@ fn wraps(trimmed: &str, next: Option<&str>) -> bool {
             .is_some_and(char::is_alphanumeric)
 }
 
-fn is_table_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with('|') && trimmed.matches('|').count() >= 2
-}
-
-fn is_table_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('|')
-        && trimmed.ends_with('|')
-        && trimmed.len() > 2
-        && trimmed.trim_matches('|').split('|').all(|cell| {
-            let cell = cell.trim();
-            !cell.is_empty() && cell.chars().all(|ch| ch == '-' || ch == ':')
-        })
-}
-
 fn line_hash(line: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in line.trim_end().bytes() {
@@ -393,6 +459,11 @@ impl Builder {
         }
     }
 
+    fn max_table_header_tokens(&self) -> usize {
+        self.budget
+            .saturating_sub(min_table_row_budget(self.budget))
+    }
+
     fn push_group(
         &mut self,
         text: &str,
@@ -400,7 +471,7 @@ impl Builder {
         tokens: usize,
         header: Option<(&str, usize)>,
     ) {
-        let header = header.filter(|&(_, tokens)| tokens <= self.budget / 2);
+        let header = header.filter(|&(_, tokens)| tokens <= self.max_table_header_tokens());
         let limit = self.budget - header.map_or(0, |(_, tokens)| tokens);
         let pieces = if tokens <= limit {
             vec![(text, tokens)]
@@ -410,9 +481,18 @@ impl Builder {
                 .map(|piece| (piece, self.tokens.count(piece)))
                 .collect()
         };
+        let split_table_row = header.is_some() && pieces.len() > 1;
         let mut piece_offset = offset;
         for (piece, tokens) in pieces {
-            self.make_room(tokens);
+            if split_table_row && piece.trim().is_empty() {
+                piece_offset += piece.len();
+                continue;
+            }
+            if split_table_row {
+                self.emit();
+            } else {
+                self.make_room(tokens);
+            }
             if self.current.is_empty() {
                 self.start = piece_offset;
                 if let Some((header, header_tokens)) = header {
@@ -427,15 +507,35 @@ impl Builder {
     }
 
     fn maybe_cut(&mut self, line: &str, tokens: usize, weight: u64) {
-        if self.size < self.min {
+        self.maybe_cut_in(line, tokens, weight, self.size, self.min, self.avg);
+    }
+
+    fn maybe_cut_table(&mut self, line: &str, tokens: usize, weight: u64, header_tokens: usize) {
+        let body_budget = self.budget.saturating_sub(header_tokens);
+        let body_size = self.size.saturating_sub(header_tokens);
+        self.maybe_cut_in(
+            line,
+            tokens,
+            weight,
+            body_size,
+            body_budget / 4,
+            body_budget / 2,
+        );
+    }
+
+    fn maybe_cut_in(
+        &mut self,
+        line: &str,
+        tokens: usize,
+        weight: u64,
+        size: usize,
+        min: usize,
+        avg: usize,
+    ) {
+        if size < min {
             return;
         }
-        let target = if self.size < self.avg {
-            self.avg
-        } else {
-            self.avg / 4
-        }
-        .max(1);
+        let target = if size < avg { avg } else { avg / 4 }.max(1);
         let draw = u128::from(line_hash(line) >> 11) * (4 * target as u128);
         if draw < (tokens as u128 * u128::from(weight)) << 53 {
             self.emit();
@@ -774,5 +874,328 @@ mod tests {
         assert_eq!(tokens_upper("abcdefghijklmno"), 8);
         assert_eq!(tokens_upper("예산"), 3);
         assert_eq!(tokens_upper("\u{034F}\u{2007}"), 5);
+    }
+
+    #[test]
+    fn korean_excel_table_chunks_carry_single_header_and_full_heading_path() {
+        let header = "| Row | 구분 | 비목 | 세부항목 | 편성액 | 비고 |";
+        let separator = "|---|---|---|---|---|---|";
+        let mut doc =
+            format!("## 세부예산\n\n### 2026년 세부 예산 편성 내역\n\n{header}\n{separator}\n");
+        for row in 1..=250 {
+            doc.push_str(&format!(
+                "| {row} | 인건비 | 연구개발비 | 외부전문가활용비_{row} | {} | 내부검토 |\n",
+                row * 10_000
+            ));
+        }
+
+        let cfg = config(|c| {
+            c.chunker.options.heading_context = true;
+            c.chunker.options.max_chunk_size = 512;
+        });
+        let chunker = LineCdcChunker::from_config(&cfg);
+        let chunks = chunker
+            .chunk(&doc, "예산내역.xlsx.md")
+            .expect("chunk korean excel table");
+
+        let table_chunks: Vec<&Chunk> = chunks
+            .iter()
+            .filter(|c| c.text.contains("| ") || c.text.contains(separator))
+            .collect();
+        assert!(
+            table_chunks.len() > 3,
+            "got {} table chunks",
+            table_chunks.len()
+        );
+
+        let mut seen = vec![0usize; 251];
+        for chunk in &table_chunks {
+            assert!(
+                chunk.heading_path.contains("세부예산"),
+                "missing sheet heading in {:?}",
+                chunk.heading_path
+            );
+            assert!(
+                chunk.heading_path.contains("2026년 세부 예산 편성 내역"),
+                "missing table caption in {:?}",
+                chunk.heading_path
+            );
+            assert!(chunk.text.starts_with(&format!("{}\n", chunk.heading_path)));
+            assert!(
+                tokens_upper(&chunk.text) <= 512,
+                "exceeded cap: {}",
+                tokens_upper(&chunk.text)
+            );
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            let header_count = lines.iter().filter(|&&l| l == header).count();
+            let sep_count = lines.iter().filter(|&&l| l == separator).count();
+            let data_rows: Vec<&&str> = lines
+                .iter()
+                .filter(|&&l| l.starts_with("| ") && l != header)
+                .collect();
+            assert_eq!(header_count, 1, "chunk header count: {:?}", chunk.text);
+            assert_eq!(sep_count, 1, "chunk separator count: {:?}", chunk.text);
+            assert!(
+                !data_rows.is_empty(),
+                "orphan header chunk: {:?}",
+                chunk.text
+            );
+            for line in data_rows {
+                let marker = "외부전문가활용비_";
+                let pos = line.find(marker).expect("row marker");
+                let num: usize = line[pos + marker.len()..]
+                    .split_whitespace()
+                    .next()
+                    .expect("row id")
+                    .parse()
+                    .expect("parse row id");
+                seen[num] += 1;
+            }
+        }
+        for (row, &count) in seen.iter().enumerate().skip(1) {
+            assert_eq!(count, 1, "row {row} appeared {count} times");
+        }
+    }
+
+    #[test]
+    fn wide_korean_table_header_over_half_budget_is_preserved_on_every_chunk() {
+        let cols: Vec<String> = (1..=25)
+            .map(|i| format!("예산항목명칭컬럼{i:02}"))
+            .collect();
+        let header = format!("| {} |", cols.join(" | "));
+        let separator = format!("|{}|", vec!["---"; cols.len()].join("|"));
+        let header_block = format!("{header}\n{separator}\n");
+        let header_tokens = tokens_upper(&header_block);
+        let budget = (header_tokens * 100) / 62;
+        assert!(
+            header_tokens * 2 > budget,
+            "header ({header_tokens}) must exceed half of budget ({budget})"
+        );
+        assert!(
+            header_tokens * 100 < budget * 75,
+            "header ({header_tokens}) should be under 75% of budget ({budget})"
+        );
+
+        let mut doc = header_block.clone();
+        for row in 1..=80 {
+            let vals: Vec<String> = (1..=25).map(|c| format!("r{row}c{c}")).collect();
+            doc.push_str(&format!("| {} |\n", vals.join(" | ")));
+        }
+
+        let chunks = LineCdcChunker::new(budget)
+            .chunk(&doc, "wide.xlsx.md")
+            .expect("chunk wide table");
+        assert!(
+            chunks.len() > 5,
+            "expected many chunks, got {}",
+            chunks.len()
+        );
+
+        let mut seen = vec![0usize; 81];
+        for chunk in &chunks {
+            assert!(
+                tokens_upper(&chunk.text) <= budget,
+                "{} > {budget}",
+                tokens_upper(&chunk.text)
+            );
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(
+                lines.iter().filter(|&&l| l == header).count(),
+                1,
+                "wide header missing or duplicated: {:?}",
+                &chunk.text[..chunk.text.len().min(200)]
+            );
+            assert_eq!(
+                lines.iter().filter(|&&l| l == separator).count(),
+                1,
+                "wide separator missing or duplicated"
+            );
+            let data_lines: Vec<&&str> = lines.iter().filter(|&&l| l.starts_with("| r")).collect();
+            assert!(!data_lines.is_empty(), "orphan wide header chunk");
+            for line in data_lines {
+                let id_str = line
+                    .strip_prefix("| r")
+                    .expect("prefix")
+                    .split('c')
+                    .next()
+                    .expect("row id");
+                let id: usize = id_str.parse().expect("parse id");
+                seen[id] += 1;
+            }
+        }
+        for (row, &count) in seen.iter().enumerate().skip(1) {
+            assert_eq!(count, 1, "row {row} appeared {count} times");
+        }
+    }
+
+    #[test]
+    fn table_after_prose_near_chunk_boundary_never_orphans_header() {
+        let budget = 320;
+        let header = "| 번호 | 부서명 | 항목명칭 | 편성금액 | 비고란 |";
+        let separator = "|---|---|---|---|---|";
+        let mut table = format!("{header}\n{separator}\n");
+        for row in 1..=20 {
+            table.push_str(&format!(
+                "| {row} | 재무팀 | 항목_{row} | {} | 정상 |\n",
+                row * 100
+            ));
+        }
+
+        for prose_lines in 1..=25 {
+            let mut doc = String::new();
+            for i in 0..prose_lines {
+                doc.push_str(&format!("머리말 문장 {i}번 예산 검토 결과 안내입니다.\n"));
+            }
+            doc.push('\n');
+            doc.push_str(&table);
+
+            let chunks = LineCdcChunker::new(budget)
+                .chunk(&doc, "boundary.md")
+                .expect("chunk");
+            let mut seen = [0usize; 21];
+            for chunk in &chunks {
+                assert!(tokens_upper(&chunk.text) <= budget);
+                let lines: Vec<&str> = chunk.text.lines().collect();
+                let header_count = lines.iter().filter(|&&l| l == header).count();
+                let sep_count = lines.iter().filter(|&&l| l == separator).count();
+                let data_rows: Vec<&&str> =
+                    lines.iter().filter(|&&l| l.contains("항목_")).collect();
+                if header_count > 0 || sep_count > 0 || !data_rows.is_empty() {
+                    assert_eq!(
+                        header_count, 1,
+                        "prose_lines={prose_lines}: {:?}",
+                        chunk.text
+                    );
+                    assert_eq!(sep_count, 1, "prose_lines={prose_lines}: {:?}", chunk.text);
+                    assert!(
+                        !data_rows.is_empty(),
+                        "orphan header for prose_lines={prose_lines}: {:?}",
+                        chunk.text
+                    );
+                    let header_pos = chunk.text.find(header).expect("header");
+                    let first_row_pos = chunk.text.find("항목_").expect("row");
+                    assert!(header_pos < first_row_pos);
+                }
+                for line in data_rows {
+                    let pos = line.find("항목_").expect("marker");
+                    let num: usize = line[pos + "항목_".len()..]
+                        .split_whitespace()
+                        .next()
+                        .expect("id")
+                        .parse()
+                        .expect("parse");
+                    seen[num] += 1;
+                }
+            }
+            for (row, &count) in seen.iter().enumerate().skip(1) {
+                assert_eq!(
+                    count, 1,
+                    "prose_lines={prose_lines} row {row} count={count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escaped_pipes_and_compact_gfm_separators_are_handled_cleanly() {
+        assert!(is_table_separator("|---|---|---|"));
+        assert!(is_table_separator("| --- | --- |"));
+        assert!(is_table_separator("|:---|---:|:---:|"));
+        assert!(is_table_separator("|-|-|"));
+        assert!(!is_table_separator("||"));
+        assert!(!is_table_separator("| | |"));
+        assert!(!is_table_separator("| : | : |"));
+        assert!(!is_table_separator("| :: |"));
+        assert!(!is_table_separator("| -:- |"));
+        assert!(!is_table_separator("||---|"));
+
+        assert!(is_table_line("| A \\| B | C |"));
+        assert!(!is_table_line("| A \\| B"));
+        assert!(is_table_line("| A \\\\|"));
+
+        let header = "| 키 | 설명 | 값 |";
+        let separator = "|:---|---:|:---:|";
+        let mut doc = format!("{header}\n{separator}\n");
+        for row in 1..=120 {
+            doc.push_str(&format!("| k{row} | 좌측 \\| 우측 {row} | v{row} |\n"));
+        }
+
+        let chunks = LineCdcChunker::new(256)
+            .chunk(&doc, "escaped.md")
+            .expect("chunk escaped");
+        assert!(chunks.len() > 3);
+        let mut seen = vec![0usize; 121];
+        for chunk in &chunks {
+            assert!(tokens_upper(&chunk.text) <= 256);
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(lines.iter().filter(|&&l| l == header).count(), 1);
+            assert_eq!(lines.iter().filter(|&&l| l == separator).count(), 1);
+            let rows: Vec<&&str> = lines.iter().filter(|&&l| l.starts_with("| k")).collect();
+            assert!(!rows.is_empty());
+            for line in rows {
+                let id: usize = line
+                    .strip_prefix("| k")
+                    .expect("prefix")
+                    .split_whitespace()
+                    .next()
+                    .expect("id")
+                    .parse()
+                    .expect("parse");
+                seen[id] += 1;
+            }
+        }
+        for (row, &count) in seen.iter().enumerate().skip(1) {
+            assert_eq!(count, 1, "row {row} count={count}");
+        }
+    }
+
+    #[test]
+    fn overlong_single_table_row_repeats_header_on_every_piece_within_budget() {
+        let budget = 200;
+        let header = "| 번호 | 내용 |";
+        let separator = "|---|---|";
+        let long_cell = "예산 세부 항목 설명입니다. ".repeat(40);
+        let doc =
+            format!("{header}\n{separator}\n| 1 | 시작행 |\n| 2 | {long_cell} |\n| 3 | 종료행 |\n");
+
+        let chunks = LineCdcChunker::new(budget)
+            .chunk(&doc, "long_row.md")
+            .expect("chunk overlong row");
+        assert!(
+            chunks.len() >= 3,
+            "expected split chunks, got {}",
+            chunks.len()
+        );
+
+        let mut total_phrase = 0usize;
+        for chunk in &chunks {
+            assert!(
+                tokens_upper(&chunk.text) <= budget,
+                "{} > {budget}: {:?}",
+                tokens_upper(&chunk.text),
+                chunk.text
+            );
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(lines.iter().filter(|&&l| l == header).count(), 1);
+            assert_eq!(lines.iter().filter(|&&l| l == separator).count(), 1);
+            assert!(lines.len() >= 3, "orphan header chunk: {:?}", chunk.text);
+            total_phrase += chunk.text.matches("예산 세부 항목 설명입니다.").count();
+        }
+        assert_eq!(total_phrase, 40);
+        assert!(chunks.iter().any(|c| c.text.contains("시작행")));
+        assert!(chunks.iter().any(|c| c.text.contains("종료행")));
+    }
+
+    #[test]
+    fn adjacent_tables_stay_in_separate_chunks_with_one_header_each() {
+        let doc = "| A | B |\n|---|---|\n| 1 | 2 |\n\n| C | D |\n|---|---|\n| 3 | 4 |\n| E | F |\n|---|---|\n| 5 | 6 |\n";
+        let chunks = LineCdcChunker::new(1000)
+            .chunk(doc, "multi.md")
+            .expect("chunk adjacent tables");
+
+        assert_eq!(chunks.len(), 3, "chunks: {chunks:?}");
+        assert!(chunks[0].text.contains("| A | B |") && !chunks[0].text.contains("| C | D |"));
+        assert!(chunks[1].text.contains("| C | D |") && !chunks[1].text.contains("| E | F |"));
+        assert!(chunks[2].text.contains("| E | F |") && !chunks[2].text.contains("| C | D |"));
     }
 }
