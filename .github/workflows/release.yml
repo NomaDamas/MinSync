@@ -35,7 +35,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.94.1
+          toolchain: 1.95.0
           targets: ${{ matrix.target }}
 
       - uses: arduino/setup-protoc@v3
@@ -120,7 +120,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.94.1
+          toolchain: 1.95.0
 
       - uses: arduino/setup-protoc@v3
         with:

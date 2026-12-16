@@ -144,6 +144,20 @@ impl Hardware {
         }
     }
 
+    pub fn min_lance_cpu_threads(&self) -> usize {
+        self.bm25_fts_num_workers().saturating_add(1).max(2)
+    }
+
+    pub fn lance_cpu_threads_override(&self, existing: Option<&str>) -> Option<usize> {
+        let floor = self.min_lance_cpu_threads();
+        match existing.and_then(|raw| raw.trim().parse::<usize>().ok()) {
+            Some(configured) if configured >= floor => None,
+            Some(_) => Some(floor),
+            None if self.cores.saturating_sub(2) < floor => Some(floor),
+            None => None,
+        }
+    }
+
     pub fn recommend(&self) -> HardwareProfile {
         let Some(ram_bytes) = self.total_ram_bytes else {
             return if self.has_accelerator() {
@@ -423,5 +437,25 @@ mod tests {
         assert!(hw.total_ram_bytes.is_some());
         assert!(!hw.summary().is_empty());
         assert!(!hw.rationale().is_empty());
+    }
+
+    #[test]
+    fn lance_cpu_threads_override_prevents_single_thread_pool_deadlock() {
+        let two_core = win(8, 2, None);
+        assert_eq!(two_core.min_lance_cpu_threads(), 2);
+        assert_eq!(two_core.lance_cpu_threads_override(None), Some(2));
+        assert_eq!(two_core.lance_cpu_threads_override(Some("1")), Some(2));
+        assert_eq!(two_core.lance_cpu_threads_override(Some("2")), None);
+
+        let four_core = win(16, 4, None);
+        assert_eq!(four_core.min_lance_cpu_threads(), 2);
+        assert_eq!(four_core.lance_cpu_threads_override(None), None);
+        assert_eq!(four_core.lance_cpu_threads_override(Some("1")), Some(2));
+
+        let sixteen_core = win(32, 16, None);
+        assert_eq!(sixteen_core.min_lance_cpu_threads(), 3);
+        assert_eq!(sixteen_core.lance_cpu_threads_override(None), None);
+        assert_eq!(sixteen_core.lance_cpu_threads_override(Some("2")), Some(3));
+        assert_eq!(sixteen_core.lance_cpu_threads_override(Some("4")), None);
     }
 }

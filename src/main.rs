@@ -24,7 +24,13 @@ fn main() {
     });
     let minsync_dir = root.join(".minsync");
 
-    let worker_threads = Hardware::probe().tokio_worker_threads();
+    let hardware = Hardware::probe();
+    let existing_lance_threads = std::env::var("LANCE_CPU_THREADS").ok();
+    if let Some(floor) = hardware.lance_cpu_threads_override(existing_lance_threads.as_deref()) {
+        std::env::set_var("LANCE_CPU_THREADS", floor.to_string());
+    }
+
+    let worker_threads = hardware.tokio_worker_threads();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .enable_all()
