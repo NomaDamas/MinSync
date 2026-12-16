@@ -3,9 +3,10 @@ use super::filters::{
     column_in_filter, filter_to_sql, has_sparse_filter, id_in_filter, missing_sparse_filter,
 };
 use super::index::{
-    bm25_fts_index_ready, bm25_fts_segment_count, compact_if_fragmented, compaction_options,
+    bm25_fts_index_ready, bm25_fts_info, compact_if_fragmented, compaction_options,
     drop_bm25_fts_index, maintain_bm25_fts_index, maintain_index, maintain_scalar_indexes,
-    DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD,
+    needs_compaction, DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD,
+    DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD,
 };
 use super::schema::{
     add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
@@ -14,16 +15,17 @@ use super::schema::{
     dedupe_documents, docs_to_batch, schema, score_sparse_batch, sparse_fields,
     sparse_rows_to_batch, string_col, updates_to_batch, validate_schema, validate_vector,
 };
-use super::sparse_index::{self, Scope};
+use super::sparse_index::{
+    self, LoadedSparseIndex, Scope, SegmentEntry, SparseManifest, MANIFEST_VERSION,
+};
 use super::{
     to_store_error, IndexingConfig, BM25_TOKENS_COLUMN, DISTANCE_COLUMN, DISTANCE_TYPE,
     SCORE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, TABLE_NAME,
     VECTOR_COLUMN,
 };
 use crate::bm25::tokenizer::tokenize as bm25_tokenize;
-use crate::bm25::Bm25ScanScorer;
 use crate::error::{MinSyncError, Result};
-use crate::sparse::inverted::IndexBuilder;
+use crate::sparse::inverted::{IndexBuilder, InvertedFile};
 use crate::sparse::{SparseVector, TopK};
 use crate::types::IndexState;
 use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk};
@@ -32,8 +34,7 @@ use arrow_schema::Schema;
 use futures::TryStreamExt;
 use lancedb::index::scalar::FullTextSearchQuery;
 use lancedb::query::{ExecutableQuery, QueryBase, Select};
-use lancedb::table::NewColumnTransform;
-use lancedb::table::OptimizeAction;
+use lancedb::table::{MergeResult, NewColumnTransform, OptimizeAction};
 use lancedb::{Connection, Table};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -44,11 +45,48 @@ const RESCORE_CHUNK: usize = 512;
 const INSERT_SUB_BATCH: usize = 1024;
 const BM25_BACKFILL_BATCH: usize = 1024;
 const BM25_META_FILE: &str = "bm25-fts-meta.json";
+const MAX_BM25_POSTFILTER_OVERFETCH: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Bm25FtsMeta {
     language: String,
     single_source_id: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingSparseDelta {
+    base_table_version: Option<(u64, u128)>,
+    model: Option<String>,
+    upserted: HashMap<String, SparseVector>,
+    deleted: HashSet<String>,
+    inserted_sources: HashSet<String>,
+    dirty: bool,
+    needs_full_reconcile: bool,
+    table_started_empty: bool,
+}
+
+impl PendingSparseDelta {
+    fn clear(&mut self) {
+        self.base_table_version = None;
+        self.model = None;
+        self.upserted.clear();
+        self.deleted.clear();
+        self.inserted_sources.clear();
+        self.dirty = false;
+        self.needs_full_reconcile = false;
+        self.table_started_empty = false;
+    }
+
+    fn reset_empty_session(&mut self) {
+        self.base_table_version = None;
+        self.model = None;
+        self.upserted.clear();
+        self.deleted.clear();
+        self.inserted_sources.clear();
+        self.dirty = false;
+        self.needs_full_reconcile = false;
+        self.table_started_empty = true;
+    }
 }
 
 enum SimplifiedFilter {
@@ -101,6 +139,7 @@ pub(super) struct LanceDbInner {
     indexing: IndexingConfig,
     store_dir: PathBuf,
     read_only: bool,
+    pending_sparse: PendingSparseDelta,
 }
 
 impl LanceDbInner {
@@ -115,7 +154,7 @@ impl LanceDbInner {
             .await
             .map_err(to_store_error)?;
         let table_names = conn.table_names().execute().await.map_err(to_store_error)?;
-        let table = if table_names.iter().any(|name| name == TABLE_NAME) {
+        let (table, table_started_empty) = if table_names.iter().any(|name| name == TABLE_NAME) {
             let table = conn
                 .open_table(TABLE_NAME)
                 .execute()
@@ -133,14 +172,22 @@ impl LanceDbInner {
                 Self::migrate(&table, &PathBuf::from(uri)).await?;
             }
             validate_schema(&table.schema().await.map_err(to_store_error)?, dim)?;
-            table
+            let empty = table.count_rows(None).await.map_err(to_store_error)? == 0;
+            (table, empty)
         } else if read_only {
             return Err(MinSyncError::NeverSynced);
         } else {
-            conn.create_empty_table(TABLE_NAME, schema(dim)?)
+            let table = conn
+                .create_empty_table(TABLE_NAME, schema(dim)?)
                 .execute()
                 .await
-                .map_err(to_store_error)?
+                .map_err(to_store_error)?;
+            (table, true)
+        };
+
+        let pending_sparse = PendingSparseDelta {
+            table_started_empty,
+            ..Default::default()
         };
 
         Ok(Self {
@@ -150,6 +197,7 @@ impl LanceDbInner {
             indexing,
             store_dir: PathBuf::from(uri),
             read_only,
+            pending_sparse,
         })
     }
 
@@ -212,35 +260,57 @@ impl LanceDbInner {
             .then_some(self.indexing.bm25_language.as_str())
     }
 
-    pub(super) async fn upsert(&self, docs: Vec<Document>) -> Result<()> {
-        if docs.is_empty() {
-            return Ok(());
+    async fn record_sparse_base(&mut self) -> Result<()> {
+        if self.pending_sparse.base_table_version.is_none() {
+            self.pending_sparse.base_table_version = Some(self.table_identity().await?);
         }
-        let bm25_lang = self.bm25_tokens_language();
-        if bm25_lang.is_none() {
-            self.remove_bm25_meta();
-        } else {
-            self.record_inserted_sources(&docs)?;
-        }
-        let docs = dedupe_documents(docs);
-        let batch = docs_to_batch(&docs, self.dim, bm25_lang)?;
-        self.merge_by_id(batch, true).await
+        Ok(())
     }
 
-    pub(super) async fn insert_new(&self, docs: Vec<Document>) -> Result<()> {
+    pub(super) async fn upsert(&mut self, docs: Vec<Document>) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
         }
-        let bm25_lang = self.bm25_tokens_language();
+        self.record_sparse_base().await?;
+        let bm25_lang = self.bm25_tokens_language().map(str::to_string);
         if bm25_lang.is_none() {
             self.remove_bm25_meta();
         } else {
             self.record_inserted_sources(&docs)?;
         }
         let docs = dedupe_documents(docs);
+        let batch = docs_to_batch(&docs, self.dim, bm25_lang.as_deref())?;
+        self.merge_by_id(batch, true).await?;
+        self.pending_sparse.dirty = true;
+        for doc in &docs {
+            self.pending_sparse
+                .inserted_sources
+                .insert(doc.source_id.clone());
+            self.pending_sparse.upserted.remove(&doc.id);
+            self.pending_sparse.deleted.insert(doc.id.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn insert_new(&mut self, docs: Vec<Document>) -> Result<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        self.record_sparse_base().await?;
+        let bm25_lang = self.bm25_tokens_language().map(str::to_string);
+        if bm25_lang.is_none() {
+            self.remove_bm25_meta();
+        } else {
+            self.record_inserted_sources(&docs)?;
+        }
+        let docs = dedupe_documents(docs);
+        for doc in &docs {
+            self.pending_sparse
+                .inserted_sources
+                .insert(doc.source_id.clone());
+        }
         let batch_schema = schema(self.dim)?;
         let dim = self.dim;
-        let bm25_lang_owned = bm25_lang.map(str::to_string);
         let mut iter = docs.into_iter();
         let batches = std::iter::from_fn(move || {
             let chunk: Vec<Document> = iter.by_ref().take(INSERT_SUB_BATCH).collect();
@@ -248,7 +318,7 @@ impl LanceDbInner {
                 return None;
             }
             Some(
-                docs_to_batch(&chunk, dim, bm25_lang_owned.as_deref())
+                docs_to_batch(&chunk, dim, bm25_lang.as_deref())
                     .map_err(|error| arrow_schema::ArrowError::ExternalError(Box::new(error))),
             )
         });
@@ -259,25 +329,27 @@ impl LanceDbInner {
             .execute()
             .await
             .map_err(to_store_error)?;
+        self.pending_sparse.dirty = true;
         Ok(())
     }
 
-    pub(super) async fn update(&self, updates: Vec<DocumentUpdate>) -> Result<()> {
+    pub(super) async fn update(&mut self, updates: Vec<DocumentUpdate>) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
         }
-        let mut last: std::collections::HashMap<&str, &DocumentUpdate> =
-            std::collections::HashMap::with_capacity(updates.len());
+        self.record_sparse_base().await?;
+        let mut last: HashMap<&str, &DocumentUpdate> = HashMap::with_capacity(updates.len());
         for update in &updates {
             last.insert(update.id.as_str(), update);
         }
         let mut ordered: Vec<&DocumentUpdate> = last.into_values().collect();
         ordered.sort_by(|a, b| a.id.cmp(&b.id));
         let batch = updates_to_batch(&ordered)?;
-        self.merge_by_id(batch, false).await
+        self.merge_by_id(batch, false).await?;
+        Ok(())
     }
 
-    async fn merge_by_id(&self, batch: RecordBatch, insert_new: bool) -> Result<()> {
+    async fn merge_by_id(&self, batch: RecordBatch, insert_new: bool) -> Result<MergeResult> {
         let batch_schema = batch.schema();
         let reader = RecordBatchIterator::new(vec![Ok(batch)], batch_schema);
         let mut merge = self.table.merge_insert(&["id"]);
@@ -288,8 +360,7 @@ impl LanceDbInner {
         merge
             .execute(Box::new(reader))
             .await
-            .map_err(to_store_error)?;
-        Ok(())
+            .map_err(to_store_error)
     }
 
     pub(super) async fn fetch(&self, ids: Vec<String>) -> Result<Vec<Document>> {
@@ -419,18 +490,38 @@ impl LanceDbInner {
         Ok(found)
     }
 
-    pub(super) async fn delete_by_filter(&self, filter: Filter) -> Result<usize> {
-        let sql = filter_to_sql(&filter)?;
-        if self
+    async fn ids_matching_sql(&self, sql: &str) -> Result<Vec<String>> {
+        let mut stream = self
             .table
-            .count_rows(Some(sql.clone()))
+            .query()
+            .only_if(sql)
+            .select(Select::Columns(vec!["id".to_string()]))
+            .execute()
             .await
-            .map_err(to_store_error)?
-            == 0
-        {
+            .map_err(to_store_error)?;
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
+            let column = string_col(&batch, "id")?;
+            for row in 0..batch.num_rows() {
+                ids.push(column.value(row).to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) async fn delete_by_filter(&mut self, filter: Filter) -> Result<usize> {
+        let sql = filter_to_sql(&filter)?;
+        let deleted_ids = self.ids_matching_sql(&sql).await?;
+        if deleted_ids.is_empty() {
             return Ok(0);
         }
+        self.record_sparse_base().await?;
         let result = self.table.delete(&sql).await.map_err(to_store_error)?;
+        self.pending_sparse.dirty = true;
+        for id in deleted_ids {
+            self.pending_sparse.upserted.remove(&id);
+            self.pending_sparse.deleted.insert(id);
+        }
         usize::try_from(result.num_deleted_rows).map_err(to_store_error)
     }
 
@@ -540,13 +631,14 @@ impl LanceDbInner {
     }
 
     pub(super) async fn set_sparse(
-        &self,
+        &mut self,
         model: String,
         rows: Vec<(String, SparseVector)>,
     ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
+        self.record_sparse_base().await?;
         let mut last: HashMap<&str, &(String, SparseVector)> = HashMap::with_capacity(rows.len());
         for row in &rows {
             last.insert(row.0.as_str(), row);
@@ -554,7 +646,48 @@ impl LanceDbInner {
         let mut ordered: Vec<&(String, SparseVector)> = last.into_values().collect();
         ordered.sort_by(|a, b| a.0.cmp(&b.0));
         let batch = sparse_rows_to_batch(&model, &ordered)?;
-        self.merge_by_id(batch, false).await
+        let merge_result = self.merge_by_id(batch, false).await?;
+        let matched: Option<HashSet<String>> =
+            if (merge_result.num_updated_rows as usize) < ordered.len() {
+                let ids: Vec<String> = ordered.iter().map(|(id, _)| id.clone()).collect();
+                Some(self.existing_ids(ids).await?)
+            } else {
+                None
+            };
+        if let Some(existing) = &matched {
+            if existing.is_empty() {
+                return Ok(());
+            }
+        }
+        self.pending_sparse.dirty = true;
+        if self
+            .pending_sparse
+            .model
+            .as_deref()
+            .is_some_and(|prev| prev != model)
+        {
+            self.pending_sparse.needs_full_reconcile = true;
+            return Ok(());
+        }
+        self.pending_sparse.model = Some(model);
+        for &(id, vector) in &ordered {
+            if matched
+                .as_ref()
+                .is_some_and(|existing| !existing.contains(id))
+            {
+                continue;
+            }
+            if vector.is_empty() {
+                self.pending_sparse.upserted.remove(id);
+                self.pending_sparse.deleted.insert(id.clone());
+            } else {
+                self.pending_sparse.deleted.remove(id);
+                self.pending_sparse
+                    .upserted
+                    .insert(id.clone(), vector.clone());
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn fetch_sparse_by_content_hash(
@@ -604,16 +737,24 @@ impl LanceDbInner {
         if topk == 0 || vector.is_empty() {
             return Ok(Vec::new());
         }
-        let ranked = match self
-            .ranked_from_index(&model, &vector, filter.as_ref(), topk)
+        if let Some(hits) = self
+            .query_sparse_from_index(&model, &vector, filter.as_ref(), topk)
             .await?
         {
-            Some(ranked) => ranked,
-            None => {
-                self.ranked_by_scan(&model, &vector, filter.as_ref(), topk)
-                    .await?
-            }
-        };
+            return Ok(hits);
+        }
+        let ranked = self
+            .ranked_by_scan(&model, &vector, filter.as_ref(), topk)
+            .await?;
+        self.fetch_scored_hits(&model, &ranked, None).await
+    }
+
+    async fn fetch_scored_hits(
+        &self,
+        model: &str,
+        ranked: &[(f32, String)],
+        extra_sql_filter: Option<&str>,
+    ) -> Result<Vec<QueryHit>> {
         if ranked.is_empty() {
             return Ok(Vec::new());
         }
@@ -621,33 +762,43 @@ impl LanceDbInner {
             .iter()
             .map(|(score, id)| (id.clone(), *score))
             .collect();
-        let batches: Vec<RecordBatch> = self
-            .table
-            .query()
-            .only_if(id_in_filter(ranked.iter().map(|(_, id)| id.as_str())))
-            .select(Select::columns(&[
-                "id",
-                "path",
-                "heading_path",
-                "chunk_type",
-                "text",
-                "content_hash",
-            ]))
-            .execute()
-            .await
-            .map_err(to_store_error)?
-            .try_collect()
-            .await
-            .map_err(to_store_error)?;
-        let mut by_id: HashMap<String, QueryHit> = HashMap::new();
-        for batch in &batches {
-            for hit in batch_to_scored_hits(batch, &scored)? {
-                by_id.insert(hit.doc_id.clone(), hit);
+        let mut by_id: HashMap<String, QueryHit> = HashMap::with_capacity(ranked.len());
+        for chunk in ranked.chunks(RESCORE_CHUNK) {
+            let mut predicate = format!(
+                "({}) AND {}",
+                id_in_filter(chunk.iter().map(|(_, id)| id.as_str())),
+                has_sparse_filter(model)
+            );
+            if let Some(extra) = extra_sql_filter {
+                predicate = format!("{predicate} AND ({extra})");
+            }
+            let batches: Vec<RecordBatch> = self
+                .table
+                .query()
+                .only_if(predicate)
+                .select(Select::columns(&[
+                    "id",
+                    "path",
+                    "heading_path",
+                    "chunk_type",
+                    "text",
+                    "content_hash",
+                ]))
+                .execute()
+                .await
+                .map_err(to_store_error)?
+                .try_collect()
+                .await
+                .map_err(to_store_error)?;
+            for batch in &batches {
+                for hit in batch_to_scored_hits(batch, &scored)? {
+                    by_id.insert(hit.doc_id.clone(), hit);
+                }
             }
         }
         Ok(ranked
-            .into_iter()
-            .filter_map(|(_, id)| by_id.remove(&id))
+            .iter()
+            .filter_map(|(_, id)| by_id.remove(id))
             .collect())
     }
 
@@ -658,33 +809,81 @@ impl LanceDbInner {
         filter: Option<Filter>,
         topk: usize,
     ) -> Result<Vec<QueryHit>> {
-        if topk == 0 {
+        if topk == 0 || !self.indexing.bm25_inverted_index {
             return Ok(Vec::new());
         }
         let query_tokens = bm25_tokenize(&query, &language)?;
         if query_tokens.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(hits) = self
-            .bm25_hits_from_fts(&language, &query_tokens, filter.as_ref(), topk)
-            .await?
-        {
-            return Ok(hits);
-        }
-        let ranked = self
-            .bm25_ranked_by_scan(&language, &query_tokens, filter.as_ref(), topk)
-            .await?;
-        if ranked.is_empty() {
+        let Some(meta) = self.read_bm25_meta() else {
+            return Ok(Vec::new());
+        };
+        if meta.language != language {
             return Ok(Vec::new());
         }
-        let scored: HashMap<String, f32> = ranked
-            .iter()
-            .map(|(score, id)| (id.clone(), *score))
-            .collect();
-        let batches: Vec<RecordBatch> = self
+        let Some(info) = bm25_fts_info(&self.table).await? else {
+            return Ok(Vec::new());
+        };
+        if info.indexed_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let effective_filter =
+            match simplify_source_filter(filter.as_ref(), meta.single_source_id.as_deref()) {
+                SimplifiedFilter::Nothing => return Ok(Vec::new()),
+                SimplifiedFilter::Everything => None,
+                SimplifiedFilter::Remaining(rem) => Some(rem),
+            };
+        let query_str = query_tokens.join(" ");
+        match effective_filter {
+            None => {
+                self.execute_bm25_fts(&query_str, None, topk, None, false)
+                    .await
+            }
+            Some(rem) if info.segments <= 1 => {
+                let sql = filter_to_sql(&rem)?;
+                self.execute_bm25_fts(&query_str, Some(&sql), topk, None, false)
+                    .await
+            }
+            Some(rem) => {
+                let sql = filter_to_sql(&rem)?;
+                let cap = info
+                    .indexed_rows
+                    .min(MAX_BM25_POSTFILTER_OVERFETCH)
+                    .max(topk);
+                let mut fetch = topk.saturating_mul(16).max(512).min(cap);
+                loop {
+                    let hits = self
+                        .execute_bm25_fts(&query_str, Some(&sql), topk, Some(fetch), true)
+                        .await?;
+                    if hits.len() >= topk || fetch >= cap {
+                        return Ok(hits);
+                    }
+                    fetch = fetch.saturating_mul(8).min(cap);
+                }
+            }
+        }
+    }
+
+    async fn execute_bm25_fts(
+        &self,
+        query_str: &str,
+        sql_filter: Option<&str>,
+        topk: usize,
+        fts_limit: Option<usize>,
+        postfilter: bool,
+    ) -> Result<Vec<QueryHit>> {
+        let mut fts = FullTextSearchQuery::new(query_str.to_string())
+            .with_column(BM25_TOKENS_COLUMN.to_string())
+            .map_err(to_store_error)?;
+        if let Some(limit) = fts_limit {
+            fts = fts.limit(Some(limit as i64));
+        }
+        let mut query = self
             .table
             .query()
-            .only_if(id_in_filter(ranked.iter().map(|(_, id)| id.as_str())))
+            .full_text_search(fts)
+            .fast_search()
             .select(Select::columns(&[
                 "id",
                 "path",
@@ -692,23 +891,33 @@ impl LanceDbInner {
                 "chunk_type",
                 "text",
                 "content_hash",
+                SCORE_COLUMN,
             ]))
+            .limit(topk);
+        if postfilter {
+            query = query.postfilter();
+        }
+        if let Some(sql) = sql_filter {
+            query = query.only_if(sql);
+        }
+        let batches: Vec<RecordBatch> = query
             .execute()
             .await
             .map_err(to_store_error)?
             .try_collect()
             .await
             .map_err(to_store_error)?;
-        let mut by_id: HashMap<String, QueryHit> = HashMap::new();
+        let mut hits = Vec::new();
         for batch in &batches {
-            for hit in batch_to_scored_hits(batch, &scored)? {
-                by_id.insert(hit.doc_id.clone(), hit);
-            }
+            hits.extend(batch_to_fts_hits(batch)?);
         }
-        Ok(ranked
-            .into_iter()
-            .filter_map(|(_, id)| by_id.remove(&id))
-            .collect())
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
+        hits.truncate(topk);
+        Ok(hits)
     }
 
     fn bm25_meta_path(&self) -> PathBuf {
@@ -785,134 +994,6 @@ impl LanceDbInner {
         } else {
             Ok(None)
         }
-    }
-
-    async fn bm25_hits_from_fts(
-        &self,
-        language: &str,
-        query_tokens: &[String],
-        filter: Option<&Filter>,
-        topk: usize,
-    ) -> Result<Option<Vec<QueryHit>>> {
-        if !self.indexing.bm25_inverted_index {
-            return Ok(None);
-        }
-        let Some(meta) = self.read_bm25_meta() else {
-            return Ok(None);
-        };
-        if meta.language != language {
-            return Ok(None);
-        }
-        let Some(segments) = bm25_fts_segment_count(&self.table).await? else {
-            return Ok(None);
-        };
-        let effective_filter =
-            match simplify_source_filter(filter, meta.single_source_id.as_deref()) {
-                SimplifiedFilter::Nothing => return Ok(Some(Vec::new())),
-                SimplifiedFilter::Everything => None,
-                SimplifiedFilter::Remaining(rem) => {
-                    if segments > 1 {
-                        return Ok(None);
-                    }
-                    Some(rem)
-                }
-            };
-        let fts = FullTextSearchQuery::new(query_tokens.join(" "))
-            .with_column(BM25_TOKENS_COLUMN.to_string())
-            .map_err(to_store_error)?;
-        let mut query = self
-            .table
-            .query()
-            .full_text_search(fts)
-            .select(Select::columns(&[
-                "id",
-                "path",
-                "heading_path",
-                "chunk_type",
-                "text",
-                "content_hash",
-                SCORE_COLUMN,
-            ]))
-            .limit(topk);
-        if let Some(filter) = effective_filter.as_ref() {
-            query = query.only_if(filter_to_sql(filter)?);
-        }
-        let batches: Vec<RecordBatch> = match query.execute().await {
-            Ok(stream) => match stream.try_collect().await {
-                Ok(batches) => batches,
-                Err(error) => {
-                    tracing::warn!("bm25 fts query stream failed, scanning instead: {error}");
-                    return Ok(None);
-                }
-            },
-            Err(error) => {
-                tracing::warn!("bm25 fts query failed, scanning instead: {error}");
-                return Ok(None);
-            }
-        };
-        let mut hits = Vec::new();
-        for batch in &batches {
-            hits.extend(batch_to_fts_hits(batch)?);
-        }
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.cmp(&b.doc_id))
-        });
-        hits.truncate(topk);
-        Ok(Some(hits))
-    }
-
-    async fn bm25_ranked_by_scan(
-        &self,
-        language: &str,
-        query_tokens: &[String],
-        filter: Option<&Filter>,
-        topk: usize,
-    ) -> Result<Vec<(f32, String)>> {
-        if topk == 0 || query_tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        let schema = self.table.schema().await.map_err(to_store_error)?;
-        let has_tokens_col = schema.field_with_name(BM25_TOKENS_COLUMN).is_ok();
-        let reuse_stored_tokens = has_tokens_col
-            && match self.read_bm25_meta() {
-                Some(meta) => meta.language == language,
-                None => self.indexing.bm25_language == language,
-            };
-        let mut query = if reuse_stored_tokens {
-            self.table
-                .query()
-                .select(Select::columns(&["id", "text", BM25_TOKENS_COLUMN]))
-        } else {
-            self.table.query().select(Select::columns(&["id", "text"]))
-        };
-        if let Some(filter) = filter {
-            query = query.only_if(filter_to_sql(filter)?);
-        }
-        let mut stream = query.execute().await.map_err(to_store_error)?;
-        let mut scorer = Bm25ScanScorer::new(query_tokens);
-        while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
-            let ids = string_col(&batch, "id")?;
-            let texts = string_col(&batch, "text")?;
-            let stored_tokens = if reuse_stored_tokens {
-                Some(string_col(&batch, BM25_TOKENS_COLUMN)?)
-            } else {
-                None
-            };
-            for row in 0..batch.num_rows() {
-                let id = ids.value(row);
-                if let Some(col) = stored_tokens {
-                    if !col.is_null(row) {
-                        scorer.observe_tokens(id, col.value(row).split_ascii_whitespace());
-                        continue;
-                    }
-                }
-                let tokens = bm25_tokenize(texts.value(row), language)?;
-                scorer.observe_tokens(id, tokens.iter().map(String::as_str));
-            }
-        }
-        Ok(scorer.finish(topk))
     }
 
     async fn backfill_bm25_tokens(&self, language: &str, only_missing: bool) -> Result<usize> {
@@ -1031,80 +1112,136 @@ impl LanceDbInner {
         Ok((manifest.version, manifest.timestamp_nanos))
     }
 
-    async fn ranked_from_index(
+    async fn query_sparse_from_index(
         &self,
         model: &str,
         vector: &SparseVector,
         filter: Option<&Filter>,
         topk: usize,
-    ) -> Result<Option<Vec<(f32, String)>>> {
+    ) -> Result<Option<Vec<QueryHit>>> {
         if !self.indexing.sparse_inverted_index {
             return Ok(None);
         }
-        let Some(file) = sparse_index::open(&self.store_dir) else {
+        let Some(loaded) = sparse_index::open(&self.store_dir) else {
             return Ok(None);
         };
-        let (version, timestamp) = self.table_identity().await?;
-        if !sparse_index::describes(file.meta(), model, version, timestamp) {
+        if loaded.manifest.model != model {
             return Ok(None);
         }
-        match sparse_index::scope(filter, file.meta()) {
-            Scope::Unknown => Ok(None),
+        let (version, timestamp) = self.table_identity().await?;
+        let (overlay_upserted, overlay_deleted, is_lagging_snapshot) =
+            if loaded.manifest.matches_table(version, timestamp) && !self.pending_sparse.dirty {
+                (None, None, false)
+            } else if !self.pending_sparse.needs_full_reconcile
+                && self.pending_sparse.dirty
+                && self.pending_sparse.base_table_version
+                    == Some((
+                        loaded.manifest.table_version,
+                        loaded.manifest.table_timestamp_nanos,
+                    ))
+                && self
+                    .pending_sparse
+                    .model
+                    .as_deref()
+                    .is_none_or(|m| m == model)
+            {
+                (
+                    Some(&self.pending_sparse.upserted),
+                    Some(&self.pending_sparse.deleted),
+                    false,
+                )
+            } else if !self.pending_sparse.dirty && loaded.manifest.table_version < version {
+                (None, None, true)
+            } else {
+                return Ok(None);
+            };
+
+        let single_source_id = if overlay_upserted.is_some() {
+            loaded.manifest.single_source_id.as_deref().filter(|src| {
+                self.pending_sparse
+                    .inserted_sources
+                    .iter()
+                    .all(|inserted| inserted == src)
+            })
+        } else {
+            loaded.manifest.single_source_id.as_deref()
+        };
+
+        match sparse_index::scope(filter, single_source_id) {
             Scope::Nothing => Ok(Some(Vec::new())),
             Scope::Everything => {
-                let candidates = match file.candidates(vector, topk) {
-                    Ok(candidates) => candidates,
+                if !is_lagging_snapshot {
+                    let ranked =
+                        match loaded.score_topk(vector, overlay_upserted, overlay_deleted, topk) {
+                            Ok(ranked) => ranked,
+                            Err(error) => {
+                                tracing::warn!(
+                                    "sparse inverted index failed, scanning instead: {error}"
+                                );
+                                return Ok(None);
+                            }
+                        };
+                    return self.fetch_scored_hits(model, &ranked, None).await.map(Some);
+                }
+                let ranked = match loaded.score_all_sorted(vector, None, None) {
+                    Ok(ranked) => ranked,
                     Err(error) => {
                         tracing::warn!("sparse inverted index failed, scanning instead: {error}");
                         return Ok(None);
                     }
                 };
-                if candidates.len() > sparse_index::max_candidates(file.len()) {
-                    return Ok(None);
-                }
-                self.rescore(model, vector, &candidates, topk)
+                self.fetch_filtered_ranked_hits(model, &ranked, None, topk)
+                    .await
+                    .map(Some)
+            }
+            Scope::Unknown => {
+                let sql = filter.map(filter_to_sql).transpose()?;
+                let ranked =
+                    match loaded.score_all_sorted(vector, overlay_upserted, overlay_deleted) {
+                        Ok(ranked) => ranked,
+                        Err(error) => {
+                            tracing::warn!(
+                                "sparse inverted index failed, scanning instead: {error}"
+                            );
+                            return Ok(None);
+                        }
+                    };
+                self.fetch_filtered_ranked_hits(model, &ranked, sql.as_deref(), topk)
                     .await
                     .map(Some)
             }
         }
     }
 
-    async fn rescore(
+    async fn fetch_filtered_ranked_hits(
         &self,
         model: &str,
-        vector: &SparseVector,
-        ids: &[String],
+        ranked: &[(f32, String)],
+        sql_filter: Option<&str>,
         topk: usize,
-    ) -> Result<Vec<(f32, String)>> {
-        let mut top = TopK::new(topk);
-        for chunk in ids.chunks(RESCORE_CHUNK) {
-            let predicate = format!(
-                "({}) AND {}",
-                id_in_filter(chunk.iter().map(String::as_str)),
-                has_sparse_filter(model)
-            );
-            let mut stream = self
-                .table
-                .query()
-                .only_if(predicate)
-                .select(Select::columns(&[
-                    "id",
-                    SPARSE_INDICES_COLUMN,
-                    SPARSE_VALUES_COLUMN,
-                ]))
-                .execute()
-                .await
-                .map_err(to_store_error)?;
-            while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
-                score_sparse_batch(&batch, vector, &mut top)?;
-            }
+    ) -> Result<Vec<QueryHit>> {
+        if ranked.is_empty() || topk == 0 {
+            return Ok(Vec::new());
         }
-        Ok(top.into_sorted())
+        let mut collected = Vec::with_capacity(topk.min(ranked.len()));
+        let mut offset = 0usize;
+        let mut chunk_size = topk.saturating_mul(4).clamp(64, RESCORE_CHUNK);
+        while offset < ranked.len() && collected.len() < topk {
+            let end = (offset + chunk_size).min(ranked.len());
+            let slice = &ranked[offset..end];
+            let hits = self.fetch_scored_hits(model, slice, sql_filter).await?;
+            collected.extend(hits);
+            offset = end;
+            chunk_size = chunk_size.saturating_mul(2).min(RESCORE_CHUNK);
+        }
+        collected.truncate(topk);
+        Ok(collected)
     }
 
-    async fn build_sparse_index(&self) -> Result<bool> {
-        let Some((model, source_id)) = self.sparse_model_and_source().await? else {
+    async fn rebuild_sparse_index_from_table(&mut self) -> Result<bool> {
+        let Some((model, single_source_id)) = self.detect_sparse_model_and_source().await? else {
             sparse_index::remove(&self.store_dir)?;
+            self.pending_sparse.clear();
             return Ok(false);
         };
         let predicate = has_sparse_filter(&model);
@@ -1115,28 +1252,23 @@ impl LanceDbInner {
             .map_err(to_store_error)?;
         if rows < self.indexing.sparse_index_min_rows {
             sparse_index::remove(&self.store_dir)?;
+            self.pending_sparse.clear();
             return Ok(false);
         }
-        if self
+        let complete = self
             .table
             .count_rows(Some(missing_sparse_filter(&model)))
             .await
             .map_err(to_store_error)?
-            > 0
-        {
-            sparse_index::remove(&self.store_dir)?;
-            return Ok(false);
-        }
+            == 0;
         let (version, timestamp) = self.table_identity().await?;
-        if let Some(file) = sparse_index::open(&self.store_dir) {
-            if sparse_index::describes(file.meta(), &model, version, timestamp)
-                && file.meta().source_id == source_id
-            {
-                return Ok(true);
-            }
-        }
+        let dir = sparse_index::index_dir(&self.store_dir);
+        std::fs::create_dir_all(&dir)?;
+        let seg_id = 1u64;
+        let file = sparse_index::segment_file_name(seg_id);
+        let seg_path = dir.join(&file);
         let mut builder = IndexBuilder::new(
-            &sparse_index::index_path(&self.store_dir),
+            &seg_path,
             &model,
             version,
             timestamp,
@@ -1173,55 +1305,110 @@ impl LanceDbInner {
             }
             builder.end_pass()?;
         }
-        Ok(builder.finish()?.is_some())
+        let Some(stats) = builder.finish()? else {
+            sparse_index::remove(&self.store_dir)?;
+            self.pending_sparse.clear();
+            return Ok(false);
+        };
+        if stats.rows < self.indexing.sparse_index_min_rows {
+            sparse_index::remove(&self.store_dir)?;
+            self.pending_sparse.clear();
+            return Ok(false);
+        }
+        let _ = InvertedFile::open(&seg_path)?;
+        let manifest = SparseManifest {
+            version: MANIFEST_VERSION,
+            model,
+            single_source_id,
+            next_segment_id: seg_id + 1,
+            segments: vec![SegmentEntry {
+                id: seg_id,
+                file,
+                rows: stats.rows,
+                postings: stats.postings,
+                dead_slots: Vec::new(),
+            }],
+            table_version: version,
+            table_timestamp_nanos: timestamp,
+            complete,
+        };
+        sparse_index::commit_manifest(&self.store_dir, &manifest)?;
+        sparse_index::cleanup_orphans(&self.store_dir, Some(&manifest))?;
+        self.pending_sparse.clear();
+        Ok(true)
     }
 
-    async fn sparse_model_and_source(&self) -> Result<Option<(String, String)>> {
+    async fn detect_sparse_model_and_source(&self) -> Result<Option<(String, Option<String>)>> {
         let mut stream = self
             .table
             .query()
             .only_if("sparse_model IS NOT NULL")
-            .select(Select::columns(&[SPARSE_MODEL_COLUMN, "source_id"]))
+            .select(Select::columns(&[SPARSE_MODEL_COLUMN]))
+            .limit(1)
             .execute()
             .await
             .map_err(to_store_error)?;
-        let mut found: Option<(String, String)> = None;
+        let mut model: Option<String> = None;
         while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
             let models = string_col(&batch, SPARSE_MODEL_COLUMN)?;
-            let sources = string_col(&batch, "source_id")?;
             for row in 0..batch.num_rows() {
-                if models.is_null(row) {
-                    continue;
-                }
-                let pair = (
-                    models.value(row).to_string(),
-                    sources.value(row).to_string(),
-                );
-                match &found {
-                    None => found = Some(pair),
-                    Some(first) if *first != pair => return Ok(None),
-                    Some(_) => {}
+                if !models.is_null(row) {
+                    model = Some(models.value(row).to_string());
+                    break;
                 }
             }
+            if model.is_some() {
+                break;
+            }
         }
-        Ok(found)
+        let Some(model) = model else {
+            return Ok(None);
+        };
+        let other_models = self
+            .table
+            .count_rows(Some(format!(
+                "sparse_model IS NOT NULL AND sparse_model <> '{}'",
+                super::filters::escape_sql_literal(&model)
+            )))
+            .await
+            .map_err(to_store_error)?;
+        if other_models > 0 {
+            return Ok(None);
+        }
+        let single_source_id = self.detect_single_source_id().await?;
+        Ok(Some((model, single_source_id)))
     }
 
-    pub(super) async fn flush(&self) -> Result<()> {
+    async fn compact_with_aligned_indexes(&self) -> Result<bool> {
+        if !needs_compaction(&self.table, self.indexing.compact_fragment_threshold).await? {
+            return Ok(false);
+        }
+        maintain_scalar_indexes(&self.table, 1).await?;
+        self.maintain_bm25_index(1, true).await?;
         compact_if_fragmented(
             &self.table,
             self.indexing.compact_fragment_threshold,
             self.indexing.compact_target_rows,
         )
-        .await?;
-        maintain_scalar_indexes(&self.table, 1).await?;
-        maintain_index(&self.table, &self.indexing).await?;
-        self.maintain_bm25_index(1, false).await?;
-        self.prune().await?;
-        self.maintain_sparse_index().await
+        .await
     }
 
-    pub(super) async fn optimize(&self) -> Result<()> {
+    pub(super) async fn flush(&mut self) -> Result<()> {
+        self.record_sparse_base().await?;
+        let compacted = self.compact_with_aligned_indexes().await?;
+        if !compacted {
+            maintain_scalar_indexes(&self.table, 1).await?;
+            self.maintain_bm25_index(1, false).await?;
+        }
+        maintain_index(&self.table, &self.indexing).await?;
+        self.prune().await?;
+        self.maintain_sparse_index(false).await
+    }
+
+    pub(super) async fn optimize(&mut self) -> Result<()> {
+        self.record_sparse_base().await?;
+        maintain_scalar_indexes(&self.table, 1).await?;
+        self.maintain_bm25_index(1, true).await?;
         self.table
             .optimize(OptimizeAction::Compact {
                 options: compaction_options(self.indexing.compact_target_rows),
@@ -1233,31 +1420,140 @@ impl LanceDbInner {
         maintain_index(&self.table, &self.indexing).await?;
         self.maintain_bm25_index(1, true).await?;
         self.prune().await?;
-        self.maintain_sparse_index().await
+        self.maintain_sparse_index(true).await
     }
 
-    async fn maintain_sparse_index(&self) -> Result<()> {
+    async fn maintain_sparse_index(&mut self, force_compact: bool) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
         sparse_index::cleanup_interrupted_builds(&self.store_dir)?;
         if !self.indexing.sparse_inverted_index {
-            return sparse_index::remove(&self.store_dir);
+            sparse_index::remove(&self.store_dir)?;
+            self.pending_sparse.clear();
+            return Ok(());
         }
-        self.build_sparse_index().await.map(|_| ())
+        let (current_version, current_timestamp) = self.table_identity().await?;
+        if let Some(mut loaded) = sparse_index::open(&self.store_dir) {
+            let base_matches = self.pending_sparse.base_table_version.map_or_else(
+                || {
+                    loaded
+                        .manifest
+                        .matches_table(current_version, current_timestamp)
+                },
+                |(v, ts)| loaded.manifest.matches_table(v, ts),
+            );
+            let model_matches = self
+                .pending_sparse
+                .model
+                .as_deref()
+                .is_none_or(|m| m == loaded.manifest.model);
+            if !self.pending_sparse.needs_full_reconcile && base_matches && model_matches {
+                let complete = self
+                    .table
+                    .count_rows(Some(missing_sparse_filter(&loaded.manifest.model)))
+                    .await
+                    .map_err(to_store_error)?
+                    == 0;
+                if !self.pending_sparse.dirty && !loaded.manifest.should_compact(force_compact) {
+                    if !loaded
+                        .manifest
+                        .matches_table(current_version, current_timestamp)
+                        || loaded.manifest.complete != complete
+                    {
+                        loaded.manifest.table_version = current_version;
+                        loaded.manifest.table_timestamp_nanos = current_timestamp;
+                        loaded.manifest.complete = complete;
+                        sparse_index::commit_manifest(&self.store_dir, &loaded.manifest)?;
+                    }
+                    self.pending_sparse.clear();
+                    return Ok(());
+                }
+                sparse_index::apply_delta(
+                    &self.store_dir,
+                    loaded,
+                    &self.pending_sparse.upserted,
+                    &self.pending_sparse.deleted,
+                    &self.pending_sparse.inserted_sources,
+                    current_version,
+                    current_timestamp,
+                    complete,
+                    self.indexing.sparse_index_memory_postings,
+                    self.indexing.sparse_index_min_rows,
+                    force_compact,
+                )?;
+                self.pending_sparse.clear();
+                return Ok(());
+            }
+        } else if self.pending_sparse.table_started_empty
+            && !self.pending_sparse.needs_full_reconcile
+        {
+            if self.pending_sparse.upserted.is_empty() {
+                self.pending_sparse.reset_empty_session();
+                return Ok(());
+            }
+            if self.pending_sparse.upserted.len() < self.indexing.sparse_index_min_rows {
+                self.pending_sparse.clear();
+                return Ok(());
+            }
+            if let Some(model) = self.pending_sparse.model.clone() {
+                let single_source_id = if self.pending_sparse.inserted_sources.len() == 1 {
+                    self.pending_sparse.inserted_sources.iter().next().cloned()
+                } else if self.pending_sparse.inserted_sources.len() > 1 {
+                    None
+                } else {
+                    self.detect_single_source_id().await?
+                };
+                let complete = self
+                    .table
+                    .count_rows(Some(missing_sparse_filter(&model)))
+                    .await
+                    .map_err(to_store_error)?
+                    == 0;
+                let empty_loaded = LoadedSparseIndex {
+                    manifest: SparseManifest {
+                        version: MANIFEST_VERSION,
+                        model,
+                        single_source_id,
+                        next_segment_id: 1,
+                        segments: Vec::new(),
+                        table_version: current_version,
+                        table_timestamp_nanos: current_timestamp,
+                        complete,
+                    },
+                    segments: Vec::new(),
+                };
+                sparse_index::apply_delta(
+                    &self.store_dir,
+                    empty_loaded,
+                    &self.pending_sparse.upserted,
+                    &self.pending_sparse.deleted,
+                    &self.pending_sparse.inserted_sources,
+                    current_version,
+                    current_timestamp,
+                    complete,
+                    self.indexing.sparse_index_memory_postings,
+                    self.indexing.sparse_index_min_rows,
+                    force_compact,
+                )?;
+                self.pending_sparse.clear();
+                return Ok(());
+            }
+        }
+        self.rebuild_sparse_index_from_table().await.map(|_| ())
     }
 
-    pub(super) async fn checkpoint(&self) -> Result<()> {
-        compact_if_fragmented(
-            &self.table,
-            self.indexing.compact_fragment_threshold,
-            self.indexing.compact_target_rows,
-        )
-        .await?;
-        maintain_scalar_indexes(&self.table, DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD).await?;
-        self.maintain_bm25_index(DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, false)
-            .await?;
-        self.prune().await
+    pub(super) async fn checkpoint(&mut self) -> Result<()> {
+        self.record_sparse_base().await?;
+        let compacted = self.compact_with_aligned_indexes().await?;
+        if !compacted {
+            maintain_scalar_indexes(&self.table, DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD)
+                .await?;
+            self.maintain_bm25_index(DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, false)
+                .await?;
+        }
+        self.prune().await?;
+        self.maintain_sparse_index(false).await
     }
 
     async fn prune(&self) -> Result<()> {
@@ -1309,11 +1605,11 @@ impl LanceDbInner {
         if !self.indexing.sparse_inverted_index {
             return Ok(false);
         }
-        let Some(file) = sparse_index::open(&self.store_dir) else {
+        let Some(loaded) = sparse_index::open(&self.store_dir) else {
             return Ok(false);
         };
         let (version, timestamp) = self.table_identity().await?;
-        Ok(sparse_index::matches_table(file.meta(), version, timestamp))
+        Ok(loaded.manifest.complete && loaded.manifest.matches_table(version, timestamp))
     }
 
     pub(super) async fn bm25_index_ready(&self) -> Result<bool> {
@@ -1393,9 +1689,9 @@ mod sparse_path_tests {
     use super::*;
 
     #[tokio::test]
-    async fn selective_queries_rescore_index_candidates_and_broad_queries_scan() {
+    async fn selective_and_broad_queries_both_answer_from_lsm_sparse_index_with_overlay() {
         let dir = tempfile::tempdir().unwrap();
-        let store = LanceDbInner::open(
+        let mut store = LanceDbInner::open(
             dir.path().to_str().unwrap(),
             1,
             IndexingConfig {
@@ -1435,29 +1731,138 @@ mod sparse_path_tests {
         store.set_sparse("m".into(), rows).await.unwrap();
         store.flush().await.unwrap();
         let query = SparseVector::from_pairs([(43, 1.5)]);
-        let indexed = store.ranked_from_index("m", &query, None, 1).await.unwrap();
-        assert_eq!(indexed, Some(vec![(3.0, "d042".into())]));
-        assert_eq!(
-            indexed.unwrap(),
-            store.ranked_by_scan("m", &query, None, 1).await.unwrap()
-        );
+        let indexed = store
+            .query_sparse_from_index("m", &query, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].doc_id, "d042");
+        assert_eq!(indexed[0].score, 3.0);
+
         let broad = SparseVector::from_pairs([(0, 1.0)]);
-        assert_eq!(
-            store.ranked_from_index("m", &broad, None, 1).await.unwrap(),
-            None
-        );
+        let broad_indexed = store
+            .query_sparse_from_index("m", &broad, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(broad_indexed.len(), 1);
+        assert_eq!(broad_indexed[0].doc_id, "d000");
+
         store
             .set_sparse("m".into(), vec![("d042".into(), SparseVector::default())])
             .await
             .unwrap();
-        assert_eq!(
-            store.ranked_from_index("m", &query, None, 1).await.unwrap(),
-            None
-        );
+        let after_clear = store
+            .query_sparse_from_index("m", &query, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_clear.is_empty());
         assert!(store
             .ranked_by_scan("m", &query, None, 1)
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn maintain_sparse_index_incremental_beats_full_rebuild_on_10x200_rows() {
+        let batches = 10usize;
+        let per_batch = 200usize;
+        let mut state = 0x517C_C1B7_2722_0A95u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        type BatchPair = (Vec<Document>, Vec<(String, SparseVector)>);
+        let mut all_batches: Vec<BatchPair> = Vec::new();
+        for b in 0..batches {
+            let docs: Vec<Document> = (0..per_batch)
+                .map(|i| Document {
+                    id: format!("m{b:02}-{i:04}"),
+                    embedding: vec![0.0],
+                    text: format!("doc {b} {i}"),
+                    source_id: "s".into(),
+                    path: format!("b{b:02}.txt"),
+                    chunk_schema_id: "schema".into(),
+                    chunk_type: "text".into(),
+                    heading_path: String::new(),
+                    content_hash: format!("h-{b}-{i}"),
+                    seen_token: "t".into(),
+                })
+                .collect();
+            let rows: Vec<(String, SparseVector)> = docs
+                .iter()
+                .map(|d| {
+                    let pairs: Vec<(u32, f32)> = (0..32)
+                        .map(|_| ((next() % 2000) as u32, (next() % 500 + 1) as f32 / 100.0))
+                        .collect();
+                    (d.id.clone(), SparseVector::from_pairs(pairs))
+                })
+                .collect();
+            all_batches.push((docs, rows));
+        }
+
+        let inc_dir = tempfile::tempdir().unwrap();
+        let mut inc = LanceDbInner::open(
+            inc_dir.path().to_str().unwrap(),
+            1,
+            IndexingConfig {
+                build_ann_index: false,
+                bm25_inverted_index: false,
+                sparse_index_min_rows: 1,
+                ..IndexingConfig::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let mut inc_total = std::time::Duration::ZERO;
+        for (docs, rows) in &all_batches {
+            inc.insert_new(docs.clone()).await.unwrap();
+            inc.set_sparse("m".into(), rows.clone()).await.unwrap();
+            let start = std::time::Instant::now();
+            inc.maintain_sparse_index(false).await.unwrap();
+            inc_total += start.elapsed();
+        }
+
+        let full_dir = tempfile::tempdir().unwrap();
+        let mut full = LanceDbInner::open(
+            full_dir.path().to_str().unwrap(),
+            1,
+            IndexingConfig {
+                build_ann_index: false,
+                bm25_inverted_index: false,
+                sparse_index_min_rows: 1,
+                ..IndexingConfig::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let mut full_total = std::time::Duration::ZERO;
+        for (docs, rows) in &all_batches {
+            full.insert_new(docs.clone()).await.unwrap();
+            full.set_sparse("m".into(), rows.clone()).await.unwrap();
+            let start = std::time::Instant::now();
+            full.rebuild_sparse_index_from_table().await.unwrap();
+            full_total += start.elapsed();
+        }
+
+        let manifest = sparse_index::read_manifest(inc_dir.path()).unwrap();
+        assert_eq!(manifest.segments.len(), batches);
+        assert!(
+            inc_total < full_total,
+            "inc={inc_total:?} full={full_total:?}"
+        );
+        eprintln!(
+            "maintain_sparse_index 10x200 rows: incremental={:?} full_rebuild={:?} speedup={:.2}x",
+            inc_total,
+            full_total,
+            full_total.as_secs_f64() / inc_total.as_secs_f64().max(1e-9)
+        );
     }
 }

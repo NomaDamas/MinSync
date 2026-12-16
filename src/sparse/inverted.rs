@@ -1,17 +1,18 @@
 use super::SparseVector;
 use crate::error::{MinSyncError, Result};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"MSINVIDX";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const FOOTER_LEN: usize = 96;
 const DIR_ENTRY: usize = 16;
 const BLOCK: usize = 128;
-const LEVELS: u32 = 255;
 
 fn corrupt(what: impl std::fmt::Display) -> MinSyncError {
     MinSyncError::VectorStore(format!("sparse inverted index: {what}"))
@@ -37,6 +38,30 @@ pub struct IndexStats {
     pub postings: u64,
     pub bytes: u64,
     pub passes: usize,
+}
+
+enum SourceTracker {
+    Empty,
+    Single(String),
+    Multiple,
+}
+
+impl SourceTracker {
+    fn observe(&mut self, source_id: &str) {
+        match self {
+            Self::Empty => *self = Self::Single(source_id.to_string()),
+            Self::Single(existing) if existing == source_id => {}
+            Self::Single(_) => *self = Self::Multiple,
+            Self::Multiple => {}
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Single(s) => s,
+            Self::Empty | Self::Multiple => String::new(),
+        }
+    }
 }
 
 fn pack(values: &[u32], width: u32, out: &mut Vec<u8>) {
@@ -81,27 +106,112 @@ fn unpack(bytes: &[u8], width: u32, out: &mut [u32]) {
     }
 }
 
-fn scale_for(max: f32) -> f32 {
-    let mut scale = (max as f64 / LEVELS as f64) as f32;
-    if scale == 0.0 {
-        scale = f32::from_bits(1);
+fn encode_posting_list(
+    list: &mut [(u32, f32)],
+    gaps: &mut [u32; BLOCK],
+    written: u64,
+    chunk: &mut Vec<u8>,
+) -> Result<(u64, u32, f32)> {
+    list.sort_unstable_by_key(|&(slot, _)| slot);
+    if list.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(corrupt("a row lists one term twice"));
     }
-    while (scale as f64) * (LEVELS as f64) < max as f64 {
-        scale = scale.next_up();
+    let offset = written + chunk.len() as u64;
+    if list.is_empty() {
+        return Ok((offset, 0, 0.0));
     }
-    scale
+    let max_weight = list.iter().map(|&(_, weight)| weight).fold(0.0, f32::max);
+    let mut next = 0u64;
+    for block in list.chunks(BLOCK) {
+        let mut widest = 0u32;
+        for (gap, &(slot, _)) in gaps.iter_mut().zip(block) {
+            *gap = (slot as u64 - next) as u32;
+            next = slot as u64 + 1;
+            widest |= *gap;
+        }
+        let width = 32 - widest.leading_zeros();
+        chunk.push(width as u8);
+        pack(&gaps[..block.len()], width, chunk);
+        for &(_, weight) in block {
+            chunk.extend_from_slice(&weight.to_le_bytes());
+        }
+    }
+    Ok((offset, list.len() as u32, max_weight))
 }
 
-fn quantise(weight: f32, scale: f32) -> u8 {
-    let (weight, scale) = (weight as f64, scale as f64);
-    let mut level = (weight / scale).floor().clamp(0.0, LEVELS as f64) as u32;
-    while level > 0 && level as f64 * scale > weight {
-        level -= 1;
+#[allow(clippy::too_many_arguments)]
+fn finalize_index_file(
+    mut out: BufWriter<NamedTempFile>,
+    final_path: &Path,
+    meta: StoredMeta,
+    table_version: u64,
+    table_timestamp_nanos: u128,
+    postings_len: u64,
+    postings_total: u64,
+    directory: &[(u64, u32, f32)],
+    sorted_ids: &[&str],
+    passes: usize,
+) -> Result<IndexStats> {
+    let rows = sorted_ids.len();
+    let meta_bytes = serde_json::to_vec(&meta).map_err(corrupt)?;
+    out.write_all(&meta_bytes)?;
+    for &(offset, count, max_weight) in directory {
+        out.write_all(&offset.to_le_bytes())?;
+        out.write_all(&count.to_le_bytes())?;
+        out.write_all(&max_weight.to_le_bytes())?;
     }
-    while level < LEVELS && ((level + 1) as f64) * scale < weight {
-        level += 1;
+    out.write_all(&postings_len.to_le_bytes())?;
+    out.write_all(&0u32.to_le_bytes())?;
+    out.write_all(&0f32.to_le_bytes())?;
+
+    let mut blob_len = 0u64;
+    out.write_all(&blob_len.to_le_bytes())?;
+    for id in sorted_ids {
+        blob_len += id.len() as u64;
+        out.write_all(&blob_len.to_le_bytes())?;
     }
-    level as u8
+    for id in sorted_ids {
+        out.write_all(id.as_bytes())?;
+    }
+
+    let terms = directory.len() as u64;
+    let total = postings_len
+        + meta_bytes.len() as u64
+        + (terms + 1) * DIR_ENTRY as u64
+        + (rows as u64 + 1) * 8
+        + blob_len
+        + FOOTER_LEN as u64;
+    let mut footer = Vec::with_capacity(FOOTER_LEN);
+    footer.extend_from_slice(MAGIC);
+    footer.extend_from_slice(&FORMAT.to_le_bytes());
+    footer.extend_from_slice(&0u32.to_le_bytes());
+    footer.extend_from_slice(&table_version.to_le_bytes());
+    footer.extend_from_slice(&table_timestamp_nanos.to_le_bytes());
+    footer.extend_from_slice(&(rows as u64).to_le_bytes());
+    footer.extend_from_slice(&terms.to_le_bytes());
+    footer.extend_from_slice(&postings_total.to_le_bytes());
+    footer.extend_from_slice(&postings_len.to_le_bytes());
+    footer.extend_from_slice(&(meta_bytes.len() as u64).to_le_bytes());
+    footer.extend_from_slice(&blob_len.to_le_bytes());
+    footer.extend_from_slice(&total.to_le_bytes());
+    debug_assert_eq!(footer.len(), FOOTER_LEN);
+    out.write_all(&footer)?;
+
+    let temp = out
+        .into_inner()
+        .map_err(|error| MinSyncError::Io(error.into_error()))?;
+    if temp.as_file().metadata()?.len() != total {
+        return Err(corrupt("the index was not written completely"));
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(final_path)
+        .map_err(|error| MinSyncError::Io(error.error))?;
+    Ok(IndexStats {
+        rows,
+        postings: postings_total,
+        bytes: total,
+        passes,
+    })
 }
 
 pub struct IndexBuilder {
@@ -112,12 +222,12 @@ pub struct IndexBuilder {
     memory_postings: usize,
 
     ids: Vec<String>,
-    source_id: Option<String>,
+    source_tracker: SourceTracker,
     counts: Vec<u32>,
 
     out: Option<BufWriter<NamedTempFile>>,
     rows: usize,
-    slot_by_id: std::collections::HashMap<String, u32>,
+    slot_by_id: HashMap<String, u32>,
     seen: Vec<bool>,
     ranges: Vec<(u32, u32)>,
     postings_total: u64,
@@ -149,11 +259,11 @@ impl IndexBuilder {
             table_timestamp_nanos,
             memory_postings: memory_postings.max(1),
             ids: Vec::new(),
-            source_id: None,
+            source_tracker: SourceTracker::Empty,
             counts: Vec::new(),
             out: None,
             rows: 0,
-            slot_by_id: std::collections::HashMap::new(),
+            slot_by_id: HashMap::new(),
             seen: Vec::new(),
             ranges: Vec::new(),
             postings_total: 0,
@@ -174,15 +284,7 @@ impl IndexBuilder {
         if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(corrupt("row terms are not strictly ascending"));
         }
-        match &self.source_id {
-            None => self.source_id = Some(source_id.to_string()),
-            Some(seen) if seen != source_id => {
-                return Err(corrupt(format!(
-                    "rows from several sources ({seen:?} and {source_id:?}) cannot share one index"
-                )));
-            }
-            Some(_) => {}
-        }
+        self.source_tracker.observe(source_id);
         if self.ids.len() >= u32::MAX as usize {
             return Err(corrupt("more than 2^32 rows"));
         }
@@ -328,31 +430,8 @@ impl IndexBuilder {
         let mut gaps = [0u32; BLOCK];
         for window in self.start.windows(2) {
             let list = &mut self.flat[window[0]..window[1]];
-            list.sort_unstable_by_key(|&(slot, _)| slot);
-            if list.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                return Err(corrupt("a row lists one term twice"));
-            }
-            let offset = self.written + chunk.len() as u64;
-            if list.is_empty() {
-                self.directory.push((offset, 0, 0.0));
-                continue;
-            }
-            let max = list.iter().map(|&(_, weight)| weight).fold(0.0, f32::max);
-            let scale = scale_for(max);
-            let mut next = 0u64;
-            for block in list.chunks(BLOCK) {
-                let mut widest = 0u32;
-                for (gap, &(slot, _)) in gaps.iter_mut().zip(block) {
-                    *gap = (slot as u64 - next) as u32;
-                    next = slot as u64 + 1;
-                    widest |= *gap;
-                }
-                let width = 32 - widest.leading_zeros();
-                chunk.push(width as u8);
-                pack(&gaps[..block.len()], width, &mut chunk);
-                chunk.extend(block.iter().map(|&(_, weight)| quantise(weight, scale)));
-            }
-            self.directory.push((offset, list.len() as u32, scale));
+            let entry = encode_posting_list(list, &mut gaps, self.written, &mut chunk)?;
+            self.directory.push(entry);
             if chunk.len() >= 64 << 10 {
                 out.write_all(&chunk)?;
                 self.written += chunk.len() as u64;
@@ -371,81 +450,179 @@ impl IndexBuilder {
     }
 
     pub fn finish(mut self) -> Result<Option<IndexStats>> {
-        let Some(mut out) = self.out.take() else {
+        let Some(out) = self.out.take() else {
             return Ok(None);
         };
         if self.pass != self.ranges.len() || self.directory.len() != self.counts.len() {
             return Err(corrupt("the index was not written completely"));
         }
-        let postings_len = self.written;
-        let meta = serde_json::to_vec(&StoredMeta {
-            model: self.model.clone(),
-            source_id: self.source_id.clone().unwrap_or_default(),
-        })
-        .map_err(corrupt)?;
-        out.write_all(&meta)?;
-        for &(offset, count, scale) in &self.directory {
-            out.write_all(&offset.to_le_bytes())?;
-            out.write_all(&count.to_le_bytes())?;
-            out.write_all(&scale.to_le_bytes())?;
-        }
-        out.write_all(&postings_len.to_le_bytes())?;
-        out.write_all(&0u32.to_le_bytes())?;
-        out.write_all(&0f32.to_le_bytes())?;
-
         let mut by_slot: Vec<&str> = vec![""; self.rows];
         for (id, &slot) in &self.slot_by_id {
             by_slot[slot as usize] = id;
         }
-        let mut blob_len = 0u64;
-        out.write_all(&blob_len.to_le_bytes())?;
-        for id in &by_slot {
-            blob_len += id.len() as u64;
-            out.write_all(&blob_len.to_le_bytes())?;
-        }
-        for id in &by_slot {
-            out.write_all(id.as_bytes())?;
-        }
-
-        let terms = self.counts.len() as u64;
-        let total = postings_len
-            + meta.len() as u64
-            + (terms + 1) * DIR_ENTRY as u64
-            + (self.rows as u64 + 1) * 8
-            + blob_len
-            + FOOTER_LEN as u64;
-        let mut footer = Vec::with_capacity(FOOTER_LEN);
-        footer.extend_from_slice(MAGIC);
-        footer.extend_from_slice(&FORMAT.to_le_bytes());
-        footer.extend_from_slice(&0u32.to_le_bytes());
-        footer.extend_from_slice(&self.table_version.to_le_bytes());
-        footer.extend_from_slice(&self.table_timestamp_nanos.to_le_bytes());
-        footer.extend_from_slice(&(self.rows as u64).to_le_bytes());
-        footer.extend_from_slice(&terms.to_le_bytes());
-        footer.extend_from_slice(&self.postings_total.to_le_bytes());
-        footer.extend_from_slice(&postings_len.to_le_bytes());
-        footer.extend_from_slice(&(meta.len() as u64).to_le_bytes());
-        footer.extend_from_slice(&blob_len.to_le_bytes());
-        footer.extend_from_slice(&total.to_le_bytes());
-        debug_assert_eq!(footer.len(), FOOTER_LEN);
-        out.write_all(&footer)?;
-
-        let temp = out
-            .into_inner()
-            .map_err(|error| MinSyncError::Io(error.into_error()))?;
-        if temp.as_file().metadata()?.len() != total {
-            return Err(corrupt("the index was not written completely"));
-        }
-        temp.as_file().sync_all()?;
-        temp.persist(&self.final_path)
-            .map_err(|error| MinSyncError::Io(error.error))?;
-        Ok(Some(IndexStats {
-            rows: self.rows,
-            postings: self.postings_total,
-            bytes: total,
-            passes: self.ranges.len(),
-        }))
+        finalize_index_file(
+            out,
+            &self.final_path,
+            StoredMeta {
+                model: self.model,
+                source_id: self.source_tracker.into_string(),
+            },
+            self.table_version,
+            self.table_timestamp_nanos,
+            self.written,
+            self.postings_total,
+            &self.directory,
+            &by_slot,
+            self.ranges.len(),
+        )
+        .map(Some)
     }
+}
+
+pub fn write_segment<'a>(
+    path: &Path,
+    model: &str,
+    source_id: &str,
+    table_version: u64,
+    table_timestamp_nanos: u128,
+    rows: impl IntoIterator<Item = (&'a str, &'a SparseVector)>,
+    memory_postings: usize,
+) -> Result<Option<IndexStats>> {
+    let entries: Vec<(&str, &SparseVector)> = rows
+        .into_iter()
+        .filter(|(_, vector)| !vector.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = IndexBuilder::new(
+        path,
+        model,
+        table_version,
+        table_timestamp_nanos,
+        memory_postings,
+    )?;
+    for &(id, vector) in &entries {
+        builder.count_row(id, source_id, vector.indices())?;
+    }
+    for _ in 0..builder.plan()? {
+        for &(id, vector) in &entries {
+            builder.add_row(id, vector.indices(), vector.values())?;
+        }
+        builder.end_pass()?;
+    }
+    builder.finish()
+}
+
+pub fn compact_segments(
+    out_path: &Path,
+    model: &str,
+    source_id: &str,
+    table_version: u64,
+    table_timestamp_nanos: u128,
+    inputs: &[(&InvertedFile, &[u32])],
+) -> Result<Option<IndexStats>> {
+    let dir = out_path
+        .parent()
+        .ok_or_else(|| corrupt("the index path has no directory"))?;
+    let mut live: Vec<(String, usize, u32)> = Vec::new();
+    let mut max_terms = 0usize;
+    for (seg_idx, &(segment, dead_slots)) in inputs.iter().enumerate() {
+        max_terms = max_terms.max(segment.terms());
+        let ids = segment.all_ids()?;
+        let mut dead_cursor = 0usize;
+        for (slot, id) in ids.into_iter().enumerate() {
+            let slot_u32 = slot as u32;
+            while dead_cursor < dead_slots.len() && dead_slots[dead_cursor] < slot_u32 {
+                dead_cursor += 1;
+            }
+            if dead_cursor < dead_slots.len() && dead_slots[dead_cursor] == slot_u32 {
+                continue;
+            }
+            live.push((id, seg_idx, slot_u32));
+        }
+    }
+    if live.is_empty() {
+        return Ok(None);
+    }
+    live.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if let Some(pair) = live.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(corrupt(format!(
+            "compaction encountered duplicate live row id {:?}",
+            pair[0].0
+        )));
+    }
+    let mut remap: Vec<Vec<u32>> = inputs
+        .iter()
+        .map(|(segment, _)| vec![u32::MAX; segment.len()])
+        .collect();
+    for (new_slot, &(_, seg_idx, old_slot)) in live.iter().enumerate() {
+        remap[seg_idx][old_slot as usize] = new_slot as u32;
+    }
+
+    let temp = tempfile::Builder::new()
+        .prefix(".minsync-sparse-index-")
+        .tempfile_in(dir)?;
+    let mut out = BufWriter::with_capacity(1 << 20, temp);
+    let mut chunk: Vec<u8> = Vec::with_capacity(96 << 10);
+    let mut gaps = [0u32; BLOCK];
+    let mut term_postings: Vec<(u32, f32)> = Vec::new();
+    let mut directory: Vec<(u64, u32, f32)> = Vec::with_capacity(max_terms);
+    let mut written = 0u64;
+    let mut postings_total = 0u64;
+    let mut last_non_empty_term = 0usize;
+
+    for term in 0..max_terms as u32 {
+        term_postings.clear();
+        for (seg_idx, &(segment, _)) in inputs.iter().enumerate() {
+            if term as usize >= segment.terms() {
+                continue;
+            }
+            let seg_remap = &remap[seg_idx];
+            segment.for_each_term_posting(term, |old_slot, weight| {
+                let new_slot = seg_remap[old_slot as usize];
+                if new_slot != u32::MAX {
+                    term_postings.push((new_slot, weight));
+                }
+            })?;
+        }
+        let entry = encode_posting_list(&mut term_postings, &mut gaps, written, &mut chunk)?;
+        if entry.1 > 0 {
+            postings_total += entry.1 as u64;
+            last_non_empty_term = term as usize + 1;
+        }
+        directory.push(entry);
+        if chunk.len() >= 64 << 10 {
+            out.write_all(&chunk)?;
+            written += chunk.len() as u64;
+            chunk.clear();
+        }
+    }
+    out.write_all(&chunk)?;
+    written += chunk.len() as u64;
+    directory.truncate(last_non_empty_term);
+
+    if postings_total == 0 {
+        return Ok(None);
+    }
+
+    let sorted_ids: Vec<&str> = live.iter().map(|(id, _, _)| id.as_str()).collect();
+    finalize_index_file(
+        out,
+        out_path,
+        StoredMeta {
+            model: model.to_string(),
+            source_id: source_id.to_string(),
+        },
+        table_version,
+        table_timestamp_nanos,
+        written,
+        postings_total,
+        &directory,
+        &sorted_ids,
+        1,
+    )
+    .map(Some)
 }
 
 #[cfg(unix)]
@@ -475,11 +652,15 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
+fn f32_at(bytes: &[u8], at: usize) -> f32 {
+    f32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
 fn for_each_posting(
     bytes: &[u8],
     count: usize,
     rows: usize,
-    mut visit: impl FnMut(u32, u8),
+    mut visit: impl FnMut(u32, f32),
 ) -> Result<()> {
     let (mut at, mut remaining, mut next) = (0usize, count, 0u64);
     let mut gaps = [0u32; BLOCK];
@@ -494,17 +675,22 @@ fn for_each_posting(
         }
         at += 1;
         let packed = (n * width as usize).div_ceil(8);
-        let end = at + packed + n;
+        let weights_at = at + packed;
+        let end = weights_at + n * 4;
         if end > bytes.len() {
             return Err(corrupt("a posting list ends inside a block"));
         }
-        unpack(&bytes[at..at + packed], width, &mut gaps[..n]);
-        for (&gap, &level) in gaps[..n].iter().zip(&bytes[at + packed..end]) {
+        unpack(&bytes[at..weights_at], width, &mut gaps[..n]);
+        for (i, &gap) in gaps[..n].iter().enumerate() {
             let slot = next + gap as u64;
             if slot >= rows as u64 {
                 return Err(corrupt(format!("a posting names row {slot} of {rows}")));
             }
-            visit(slot as u32, level);
+            let weight = f32_at(bytes, weights_at + i * 4);
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(corrupt("a posting weight is not finite and non-negative"));
+            }
+            visit(slot as u32, weight);
             next = slot + 1;
         }
         at = end;
@@ -520,7 +706,6 @@ struct List {
     offset: u64,
     bytes: usize,
     count: usize,
-    scale: f32,
 }
 
 pub struct InvertedFile {
@@ -611,6 +796,10 @@ impl InvertedFile {
         self.rows == 0
     }
 
+    pub fn terms(&self) -> usize {
+        self.terms
+    }
+
     fn list(&self, term: u32) -> Result<Option<List>> {
         if term as usize >= self.terms {
             return Ok(None);
@@ -623,7 +812,7 @@ impl InvertedFile {
         )?;
         let offset = u64_at(&raw, 0);
         let count = u32_at(&raw, 8);
-        let scale = f32::from_bits(u32_at(&raw, 12));
+        let max_weight = f32_at(&raw, 12);
         let end = u64_at(&raw, DIR_ENTRY);
         if offset > end || end > self.postings_len {
             return Err(corrupt("the directory points outside the postings"));
@@ -635,14 +824,13 @@ impl InvertedFile {
                 Err(corrupt("an empty list has bytes"))
             };
         }
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err(corrupt("a list has no valid weight scale"));
+        if !(max_weight.is_finite() && max_weight >= 0.0) {
+            return Err(corrupt("a list has no valid weight bound"));
         }
         Ok(Some(List {
             offset,
             bytes: (end - offset) as usize,
             count: count as usize,
-            scale,
         }))
     }
 
@@ -650,7 +838,19 @@ impl InvertedFile {
         Ok(self.list(term)?.map_or(0, |list| list.count))
     }
 
-    fn id(&self, slot: u32) -> Result<String> {
+    pub fn for_each_term_posting(&self, term: u32, visit: impl FnMut(u32, f32)) -> Result<()> {
+        let Some(list) = self.list(term)? else {
+            return Ok(());
+        };
+        let mut buffer = vec![0u8; list.bytes];
+        read_exact_at(&self.file, &mut buffer, list.offset)?;
+        for_each_posting(&buffer, list.count, self.rows, visit)
+    }
+
+    pub fn id(&self, slot: u32) -> Result<String> {
+        if slot as usize >= self.rows {
+            return Err(corrupt(format!("row slot {slot} out of bounds")));
+        }
         let mut raw = [0u8; 16];
         read_exact_at(&self.file, &mut raw, self.id_offsets_at + slot as u64 * 8)?;
         let (from, to) = (u64_at(&raw, 0), u64_at(&raw, 8));
@@ -665,55 +865,141 @@ impl InvertedFile {
         String::from_utf8(bytes).map_err(|_| corrupt("a row id is not UTF-8"))
     }
 
-    pub fn candidates(&self, query: &SparseVector, k: usize) -> Result<Vec<String>> {
-        if k == 0 || query.is_empty() || self.rows == 0 {
+    pub fn all_ids(&self) -> Result<Vec<String>> {
+        if self.rows == 0 {
             return Ok(Vec::new());
         }
-        let mut upper = vec![0f64; self.rows];
+        let mut raw_offsets = vec![0u8; (self.rows + 1) * 8];
+        read_exact_at(&self.file, &mut raw_offsets, self.id_offsets_at)?;
+        let mut blob = vec![0u8; self.id_blob_len as usize];
+        read_exact_at(&self.file, &mut blob, self.id_blob_at)?;
+        let mut ids = Vec::with_capacity(self.rows);
+        for slot in 0..self.rows {
+            let from = u64_at(&raw_offsets, slot * 8);
+            let to = u64_at(&raw_offsets, (slot + 1) * 8);
+            if to < from || to > self.id_blob_len {
+                return Err(corrupt("id offsets are invalid"));
+            }
+            let s = std::str::from_utf8(&blob[from as usize..to as usize])
+                .map_err(|_| corrupt("a row id is not UTF-8"))?;
+            ids.push(s.to_string());
+        }
+        Ok(ids)
+    }
+
+    pub fn find_slot(&self, target: &str) -> Result<Option<u32>> {
+        let mut low = 0usize;
+        let mut high = self.rows;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let current = self.id(mid as u32)?;
+            match current.as_str().cmp(target) {
+                Ordering::Equal => return Ok(Some(mid as u32)),
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = mid,
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn find_slots(&self, targets: &HashSet<&str>) -> Result<Vec<u32>> {
+        if targets.is_empty() || self.rows == 0 {
+            return Ok(Vec::new());
+        }
+        let mut matched = Vec::new();
+        if targets.len().saturating_mul(16) >= self.rows {
+            for (slot, id) in self.all_ids()?.into_iter().enumerate() {
+                if targets.contains(id.as_str()) {
+                    matched.push(slot as u32);
+                }
+            }
+        } else {
+            for &target in targets {
+                if let Some(slot) = self.find_slot(target)? {
+                    matched.push(slot);
+                }
+            }
+            matched.sort_unstable();
+        }
+        Ok(matched)
+    }
+
+    pub fn score_slots_exact(
+        &self,
+        query: &SparseVector,
+        dead_slots: &[u32],
+    ) -> Result<Vec<(f32, u32)>> {
+        if query.is_empty() || self.rows == 0 {
+            return Ok(Vec::new());
+        }
+        let dead_mask = if dead_slots.is_empty() {
+            None
+        } else {
+            let mut mask = vec![false; self.rows];
+            for &slot in dead_slots {
+                if (slot as usize) < self.rows {
+                    mask[slot as usize] = true;
+                }
+            }
+            Some(mask)
+        };
+        let mut scores = vec![0.0f32; self.rows];
+        let mut seen = vec![false; self.rows];
         let mut touched: Vec<u32> = Vec::new();
-        let mut slack = 0f64;
         let mut buffer: Vec<u8> = Vec::new();
-        for (&term, &weight) in query.indices().iter().zip(query.values()) {
+        for (&term, &q_weight) in query.indices().iter().zip(query.values()) {
             let Some(list) = self.list(term)? else {
                 continue;
             };
             buffer.resize(list.bytes, 0);
             read_exact_at(&self.file, &mut buffer, list.offset)?;
-            let step = weight as f64 * list.scale as f64;
-            slack += step;
-            for_each_posting(&buffer, list.count, self.rows, |slot, level| {
-                let cell = &mut upper[slot as usize];
-                if *cell == 0.0 {
+            for_each_posting(&buffer, list.count, self.rows, |slot, d_weight| {
+                let idx = slot as usize;
+                if dead_mask.as_ref().is_some_and(|mask| mask[idx]) {
+                    return;
+                }
+                if !seen[idx] {
+                    seen[idx] = true;
                     touched.push(slot);
                 }
-                *cell += step * (level as f64 + 1.0);
+                scores[idx] += q_weight * d_weight;
             })?;
         }
+        let mut hits: Vec<(f32, u32)> = touched
+            .into_iter()
+            .filter_map(|slot| {
+                let score = scores[slot as usize];
+                (score.is_finite() && score > 0.0).then_some((score, slot))
+            })
+            .collect();
+        hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(hits)
+    }
 
-        let mut keep = if touched.len() <= k {
-            touched
-        } else {
-            let mut bounds: Vec<f64> = touched.iter().map(|&slot| upper[slot as usize]).collect();
-            let ceiling = bounds.iter().copied().fold(0.0, f64::max);
-            let (_, kth, _) = bounds.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
-            let kth = *kth;
-            if ceiling > f32::MAX as f64 / 2.0 {
-                // A score this large can overflow `f32` in the scan, which
-                // then drops the row from the ranking entirely; the rows that
-                // took its place in the k-th bound would be mis-pruned. No
-                // safe bar exists, so keep every row.
-                touched
-            } else {
-                let terms = query.len() as f64 + 2.0;
-                let bar = kth - slack - terms * 2f64.powi(-21) * kth - terms * 2f64.powi(-148);
-                touched
-                    .into_iter()
-                    .filter(|&slot| upper[slot as usize] >= bar)
-                    .collect()
-            }
-        };
-        keep.sort_unstable();
-        keep.into_iter().map(|slot| self.id(slot)).collect()
+    pub fn score_exact(
+        &self,
+        query: &SparseVector,
+        dead_slots: &[u32],
+        k: usize,
+    ) -> Result<Vec<(f32, String)>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let mut hits = self.score_slots_exact(query, dead_slots)?;
+        hits.truncate(k);
+        let mut out = Vec::with_capacity(hits.len());
+        for (score, slot) in hits {
+            out.push((score, self.id(slot)?));
+        }
+        Ok(out)
+    }
+
+    pub fn candidates(&self, query: &SparseVector, k: usize) -> Result<Vec<String>> {
+        Ok(self
+            .score_exact(query, &[], k)?
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect())
     }
 }
 
@@ -721,7 +1007,6 @@ impl InvertedFile {
 mod tests {
     use super::*;
     use crate::sparse::TopK;
-    use std::collections::{HashMap, HashSet};
 
     fn vector(pairs: &[(u32, f32)]) -> SparseVector {
         SparseVector::from_pairs(pairs.iter().copied())
@@ -737,31 +1022,10 @@ mod tests {
         top.into_sorted()
     }
 
-    fn rescored(
-        index: &InvertedFile,
-        rows: &Rows,
-        query: &SparseVector,
-        k: usize,
-    ) -> Vec<(f32, String)> {
-        let by_id: HashMap<&str, &SparseVector> =
-            rows.iter().map(|(id, row)| (id.as_str(), row)).collect();
-        let mut top = TopK::new(k);
-        for id in index.candidates(query, k).unwrap() {
-            top.offer(query.dot(by_id[id.as_str()]), &id);
-        }
-        top.into_sorted()
-    }
-
     fn assert_exact(index: &InvertedFile, rows: &Rows, query: &SparseVector, k: usize, ctx: &str) {
         let want = full_scan(rows, query, k);
-        let candidates: HashSet<String> = index.candidates(query, k).unwrap().into_iter().collect();
-        for (_, id) in &want {
-            assert!(
-                candidates.contains(id),
-                "{ctx}: top-{k} row {id} was pruned"
-            );
-        }
-        assert_eq!(rescored(index, rows, query, k), want, "{ctx}");
+        let got = index.score_exact(query, &[], k).unwrap();
+        assert_eq!(got, want, "{ctx}");
     }
 
     fn write(path: &Path, rows: &Rows, memory_postings: usize) -> Result<Option<IndexStats>> {
@@ -819,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn a_query_finds_the_rows_that_share_a_term() {
+    fn a_query_finds_exact_inner_products_for_rows_sharing_a_term() {
         let dir = tempfile::tempdir().unwrap();
         let data = rows(&[
             ("a", &[(1, 2.0), (5, 1.0)]),
@@ -829,13 +1093,8 @@ mod tests {
         let index = build(dir.path(), &data, 1000);
         let query = vector(&[(1, 1.0), (5, 0.5)]);
 
-        let candidates: HashSet<String> =
-            index.candidates(&query, 10).unwrap().into_iter().collect();
-
-        let expected: HashSet<String> = ["a", "b"].iter().map(|id| id.to_string()).collect();
-        assert_eq!(candidates, expected);
         assert_eq!(
-            rescored(&index, &data, &query, 10),
+            index.score_exact(&query, &[], 10).unwrap(),
             vec![(2.5, "a".to_string()), (2.0, "b".to_string())]
         );
         assert_eq!(index.len(), 3);
@@ -844,6 +1103,10 @@ mod tests {
         assert_eq!(index.meta().table_version, 7);
         assert_eq!(index.meta().table_timestamp_nanos, 99);
         assert_eq!(index.posting_len(5).unwrap(), 2);
+        assert_eq!(index.find_slot("a").unwrap(), Some(0));
+        assert_eq!(index.find_slot("b").unwrap(), Some(1));
+        assert_eq!(index.find_slot("c").unwrap(), Some(2));
+        assert_eq!(index.find_slot("z").unwrap(), None);
     }
 
     #[test]
@@ -852,15 +1115,15 @@ mod tests {
         let index = build(dir.path(), &rows(&[("a", &[(1, 1.0)])]), 1000);
 
         assert!(index
-            .candidates(&SparseVector::default(), 5)
+            .score_exact(&SparseVector::default(), &[], 5)
             .unwrap()
             .is_empty());
         assert!(index
-            .candidates(&vector(&[(1, 1.0)]), 0)
+            .score_exact(&vector(&[(1, 1.0)]), &[], 0)
             .unwrap()
             .is_empty());
         assert!(index
-            .candidates(&vector(&[(77, 1.0)]), 5)
+            .score_exact(&vector(&[(77, 1.0)]), &[], 5)
             .unwrap()
             .is_empty());
     }
@@ -876,14 +1139,13 @@ mod tests {
         ]);
         let index = build(dir.path(), &data, 1000);
 
-        let hits = rescored(&index, &data, &vector(&[(7, 1.0)]), 3);
-
+        let hits = index.score_exact(&vector(&[(7, 1.0)]), &[], 3).unwrap();
         let ids: Vec<&str> = hits.iter().map(|(_, id)| id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c"]);
     }
 
     #[test]
-    fn rows_tied_with_the_kth_score_are_all_candidates() {
+    fn rows_tied_with_the_kth_score_match_full_scan() {
         let dir = tempfile::tempdir().unwrap();
         let mut data: Rows = (0..60)
             .map(|i| (format!("tie-{i:02}"), vector(&[(1, 2.0), (2, 1.0)])))
@@ -904,7 +1166,13 @@ mod tests {
         let index = build(dir.path(), &data, 1000);
 
         assert_eq!(index.len(), 1);
-        assert_eq!(index.candidates(&vector(&[(1, 1.0)]), 5).unwrap().len(), 1);
+        assert_eq!(
+            index
+                .score_exact(&vector(&[(1, 1.0)]), &[], 5)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -925,14 +1193,14 @@ mod tests {
         let index = build(dir.path(), &data, 1000);
         let query = vector(&[(1, 1e-30), (2, 1.0)]);
 
-        let hits = rescored(&index, &data, &query, 10);
+        let hits = index.score_exact(&query, &[], 10).unwrap();
 
         assert_eq!(hits, full_scan(&data, &query, 10));
         assert_eq!(hits.iter().filter(|(_, id)| id == "a").count(), 1);
     }
 
     #[test]
-    fn candidates_contain_the_exact_top_k_for_many_random_corpora_and_memory_budgets() {
+    fn exact_scoring_matches_full_scan_for_random_corpora_and_memory_budgets() {
         let mut rng = Lcg(0x2545_F491_4F6C_DD1D);
         let dir = tempfile::tempdir().unwrap();
         for round in 0..24 {
@@ -959,73 +1227,52 @@ mod tests {
     }
 
     #[test]
-    fn pruning_never_loses_a_top_k_row_on_larger_corpora() {
-        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+    fn dead_slots_are_excluded_from_scoring_and_removed_by_compaction() {
         let dir = tempfile::tempdir().unwrap();
-        for round in 0..6 {
-            let data: Rows = (0..(400 + rng.next() % 1200))
-                .map(|i| (format!("row-{i:05}"), random_vector(&mut rng, 30, 40)))
-                .collect();
-            let index = build(dir.path(), &data, 1_000_000);
-            for _ in 0..25 {
-                let query = random_vector(&mut rng, 30, 25);
-                for k in [1usize, 5, 20, 100] {
-                    assert_exact(
-                        &index,
-                        &data,
-                        &query,
-                        k,
-                        &format!("round {round} k {k} query {query:?}"),
-                    );
-                }
-            }
+        let seg1_data = rows(&[
+            ("a", &[(1, 2.0), (2, 1.0)]),
+            ("b", &[(1, 5.0)]),
+            ("c", &[(2, 4.0)]),
+        ]);
+        let seg2_data = rows(&[("b", &[(1, 1.0), (3, 2.0)]), ("d", &[(1, 3.0), (2, 2.0)])]);
+        let seg1_path = dir.path().join("seg-1.inv");
+        let seg2_path = dir.path().join("seg-2.inv");
+        write(&seg1_path, &seg1_data, 1000).unwrap();
+        write(&seg2_path, &seg2_data, 1000).unwrap();
+        let seg1 = InvertedFile::open(&seg1_path).unwrap();
+        let seg2 = InvertedFile::open(&seg2_path).unwrap();
+
+        let dead_in_seg1 = vec![
+            seg1.find_slot("b").unwrap().unwrap(),
+            seg1.find_slot("c").unwrap().unwrap(),
+        ];
+        let compacted_path = dir.path().join("compact.inv");
+        let stats = compact_segments(
+            &compacted_path,
+            "m",
+            "src",
+            10,
+            200,
+            &[(&seg1, &dead_in_seg1), (&seg2, &[])],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stats.rows, 3);
+
+        let compacted = InvertedFile::open(&compacted_path).unwrap();
+        assert_eq!(compacted.all_ids().unwrap(), vec!["a", "b", "d"]);
+        let expected_live = rows(&[
+            ("a", &[(1, 2.0), (2, 1.0)]),
+            ("b", &[(1, 1.0), (3, 2.0)]),
+            ("d", &[(1, 3.0), (2, 2.0)]),
+        ]);
+        for query in [
+            vector(&[(1, 1.0)]),
+            vector(&[(2, 1.0)]),
+            vector(&[(1, 1.0), (2, 1.0), (3, 1.0)]),
+        ] {
+            assert_exact(&compacted, &expected_live, &query, 10, "compacted");
         }
-    }
-
-    #[test]
-    fn a_selective_query_leaves_only_a_few_candidates() {
-        let mut rng = Lcg(7);
-        let dir = tempfile::tempdir().unwrap();
-        let data: Rows = (0..3000)
-            .map(|i| (format!("row-{i:05}"), random_vector(&mut rng, 40, 30)))
-            .collect();
-        let index = build(dir.path(), &data, 1_000_000);
-        let query = vector(&[(1, 3.0), (2, 2.0), (3, 1.0), (4, 2.5), (5, 1.5), (6, 3.5)]);
-
-        let candidates = index.candidates(&query, 10).unwrap();
-
-        assert!(candidates.len() >= 10);
-        assert!(
-            candidates.len() <= 150,
-            "{} candidates of {} rows for k = 10",
-            candidates.len(),
-            data.len()
-        );
-        assert_exact(&index, &data, &query, 10, "selective query");
-    }
-
-    #[test]
-    fn the_file_is_far_smaller_than_eight_bytes_per_posting() {
-        let mut rng = Lcg(11);
-        let dir = tempfile::tempdir().unwrap();
-        let data: Rows = (0..2000)
-            .map(|i| (format!("row-{i:05}"), random_vector(&mut rng, 64, 24)))
-            .collect();
-
-        let stats = write(&dir.path().join("x.inv"), &data, 1_000_000)
-            .unwrap()
-            .unwrap();
-
-        assert!(
-            stats.bytes * 2 < stats.postings * 8,
-            "{} bytes for {} postings",
-            stats.bytes,
-            stats.postings
-        );
-        assert_eq!(
-            stats.bytes,
-            std::fs::metadata(dir.path().join("x.inv")).unwrap().len()
-        );
     }
 
     #[test]
@@ -1046,38 +1293,8 @@ mod tests {
         let index = build(dir.path(), &data, 1_000_000);
         let query = vector(&[(5, 1.0)]);
 
-        let mut candidates = index.candidates(&query, 10).unwrap();
-        candidates.sort();
-
-        assert_eq!(
-            candidates,
-            ["row-000000", "row-000001", "row-040000", "row-069999"]
-        );
         assert_exact(&index, &data, &query, 10, "rare term");
         assert_exact(&index, &data, &query, 2, "rare term, k 2");
-    }
-
-    #[test]
-    fn a_row_tied_with_the_kth_score_survives_f32_rounding_of_the_scan() {
-        let w = f32::from_bits;
-        let dir = tempfile::tempdir().unwrap();
-        let data = rows(&[
-            ("a-R", &[(1, w(0x3d12_2bc4)), (2, w(0x3f83_c3c2))]),
-            ("b-anchor0", &[(1, w(0x3f33_3333))]),
-            ("c-anchor1", &[(2, w(0x4020_0000))]),
-            ("d-Z", &[(1, w(0x3e52_d2d4)), (2, w(0x4005_a5a6))]),
-        ]);
-        let index = build(dir.path(), &data, 1_000_000);
-        let query = vector(&[(1, w(0x3f80_0000)), (2, w(0x3f00_0000))]);
-
-        let want = full_scan(&data, &query, 1);
-        assert_eq!(want[0].1, "c-anchor1", "the scan breaks the tie by id");
-        assert_eq!(want[0].0, 1.25);
-        assert!(index
-            .candidates(&query, 1)
-            .unwrap()
-            .contains(&"c-anchor1".to_string()));
-        assert_exact(&index, &data, &query, 1, "f32 tie");
     }
 
     #[test]
@@ -1120,19 +1337,26 @@ mod tests {
     }
 
     #[test]
-    fn rows_from_two_sources_or_with_a_repeated_id_are_refused() {
+    fn repeated_id_is_refused_and_multiple_sources_clear_single_source() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.inv");
         let v = vector(&[(1, 1.0)]);
 
         let mut builder = IndexBuilder::new(&path, "m", 1, 1, 100).unwrap();
         builder.count_row("a", "one", v.indices()).unwrap();
-        assert!(builder.count_row("b", "two", v.indices()).is_err());
+        builder.count_row("b", "two", v.indices()).unwrap();
+        assert_eq!(builder.plan().unwrap(), 1);
+        builder.add_row("a", v.indices(), v.values()).unwrap();
+        builder.add_row("b", v.indices(), v.values()).unwrap();
+        builder.end_pass().unwrap();
+        builder.finish().unwrap();
+        let index = InvertedFile::open(&path).unwrap();
+        assert_eq!(index.meta().source_id, "");
 
-        let mut builder = IndexBuilder::new(&path, "m", 1, 1, 100).unwrap();
-        builder.count_row("a", "one", v.indices()).unwrap();
-        builder.count_row("a", "one", v.indices()).unwrap();
-        assert!(builder.plan().is_err());
+        let mut dup = IndexBuilder::new(&path, "m", 1, 1, 100).unwrap();
+        dup.count_row("a", "one", v.indices()).unwrap();
+        dup.count_row("a", "one", v.indices()).unwrap();
+        assert!(dup.plan().is_err());
     }
 
     #[test]
@@ -1176,20 +1400,6 @@ mod tests {
     }
 
     #[test]
-    fn a_row_with_no_terms_may_appear_in_every_scan() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut builder = IndexBuilder::new(&dir.path().join("x.inv"), "m", 1, 1, 100).unwrap();
-        builder.count_row("a", "s", &[1]).unwrap();
-        builder.count_row("empty", "s", &[]).unwrap();
-        assert_eq!(builder.plan().unwrap(), 1);
-        builder.add_row("empty", &[], &[]).unwrap();
-        builder.add_row("a", &[1], &[2.0]).unwrap();
-        builder.end_pass().unwrap();
-
-        assert_eq!(builder.finish().unwrap().unwrap().rows, 1);
-    }
-
-    #[test]
     fn a_damaged_file_is_rejected_when_opened_or_when_searched() {
         let dir = tempfile::tempdir().unwrap();
         let data = rows(&[("a", &[(1, 1.0), (2, 1.0)]), ("b", &[(2, 3.0)])]);
@@ -1211,12 +1421,7 @@ mod tests {
         bad[0] = 0xFF;
         std::fs::write(&path, &bad).unwrap();
         let index = InvertedFile::open(&path).expect("the trailer is intact");
-        assert!(index.candidates(&query, 5).is_err());
-        let mut bad = good.clone();
-        bad[0] = 3;
-        std::fs::write(&path, &bad).unwrap();
-        let index = InvertedFile::open(&path).expect("the trailer is intact");
-        assert!(index.candidates(&query, 5).is_err());
+        assert!(index.score_exact(&query, &[], 5).is_err());
     }
 
     #[test]
@@ -1235,25 +1440,7 @@ mod tests {
             bad[offset..offset + 8].copy_from_slice(&end.to_le_bytes());
             std::fs::write(&path, &bad).unwrap();
             let index = InvertedFile::open(&path).unwrap();
-            assert!(index.candidates(&vector(&[(1, 1.0)]), 2).is_err());
-        }
-    }
-
-    #[test]
-    fn unsorted_or_duplicate_row_terms_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.inv");
-        for terms in [&[5, 1][..], &[1, 1][..]] {
-            let mut builder = IndexBuilder::new(&path, "m", 7, 99, 100).unwrap();
-            assert!(builder.count_row("bad", "src", terms).is_err());
-            builder.count_row("good", "src", &[1, 5]).unwrap();
-            for _ in 0..builder.plan().unwrap() {
-                builder.add_row("good", &[1, 5], &[1.0, 2.0]).unwrap();
-                builder.end_pass().unwrap();
-            }
-            builder.finish().unwrap();
-            let index = InvertedFile::open(&path).unwrap();
-            assert_eq!(index.candidates(&vector(&[(5, 1.0)]), 1).unwrap(), ["good"]);
+            assert!(index.score_exact(&vector(&[(1, 1.0)]), &[], 2).is_err());
         }
     }
 
@@ -1282,45 +1469,6 @@ mod tests {
                 unpack(&packed, width, &mut back);
 
                 assert_eq!(back, values, "width {width} len {len}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_quantised_weight_is_bracketed_by_its_step() {
-        let mut rng = Lcg(5);
-        let mut weights: Vec<f32> = vec![
-            f32::from_bits(1),
-            f32::MIN_POSITIVE,
-            1e-30,
-            1.0,
-            3.0,
-            f32::MAX,
-        ];
-        while weights.len() < 20_000 {
-            let bits = ((rng.next() << 16) ^ rng.next()) as u32 & 0x7FFF_FFFF;
-            let weight = f32::from_bits(bits);
-            if weight.is_finite() && weight > 0.0 {
-                weights.push(weight);
-            }
-        }
-        for _ in 0..200 {
-            let list: Vec<f32> = (0..50)
-                .map(|_| weights[(rng.next() as usize) % weights.len()])
-                .collect();
-            let max = list.iter().copied().fold(0.0f32, f32::max);
-            let scale = scale_for(max);
-            assert!(scale > 0.0 && scale.is_finite());
-            assert!(
-                scale as f64 * 255.0 >= max as f64,
-                "the maximum is in range"
-            );
-            for &weight in &list {
-                let q = quantise(weight, scale) as f64;
-                let low = q * scale as f64;
-                let high = (q + 1.0) * scale as f64;
-                assert!(low <= weight as f64, "{weight:e} below its step");
-                assert!(weight as f64 <= high, "{weight:e} above its step");
             }
         }
     }

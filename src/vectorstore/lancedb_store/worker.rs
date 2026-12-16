@@ -89,7 +89,7 @@ pub(super) fn run_worker(
         }
     };
 
-    let inner = match rt.block_on(LanceDbInner::open(&uri, dim, indexing, read_only)) {
+    let mut inner = match rt.block_on(LanceDbInner::open(&uri, dim, indexing, read_only)) {
         Ok(inner) => inner,
         Err(error) => {
             let _ = init_tx.send(Err(error));

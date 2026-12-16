@@ -118,7 +118,11 @@ fn query_answers_from_the_index_with_exactly_the_scans_ranking() {
         first[0]["index_state"]["sparse_indexed"], true,
         "a finished sync leaves an index that describes the table: {first}"
     );
-    assert!(root.path().join(".minsync/store/sparse-index.inv").exists());
+    assert!(root
+        .path()
+        .join(".minsync/store/sparse-index/manifest.json")
+        .exists());
+    assert!(!root.path().join(".minsync/store/sparse-index.inv").exists());
 
     let mut via_index = Vec::new();
     for query in QUERIES {
@@ -248,8 +252,10 @@ fn a_corrupt_index_file_costs_nothing_but_the_scan() {
         &["query", QUERIES[1], "-k", "10"],
     ));
 
-    let file = root.path().join(".minsync/store/sparse-index.inv");
-    let bytes = std::fs::read(&file).expect("index file");
+    let file = root
+        .path()
+        .join(".minsync/store/sparse-index/manifest.json");
+    let bytes = std::fs::read(&file).expect("manifest file");
     std::fs::write(&file, &bytes[..bytes.len() / 3]).expect("truncate");
 
     let got = run_json(
@@ -280,6 +286,38 @@ fn a_workspace_below_the_minimum_never_gets_an_index() {
     let hits = run_json(root.path(), cache.path(), &["query", QUERIES[0], "-k", "5"]);
 
     assert_eq!(hits[0]["index_state"]["sparse_indexed"], false);
+    assert!(!root
+        .path()
+        .join(".minsync/store/sparse-index/manifest.json")
+        .exists());
     assert!(!root.path().join(".minsync/store/sparse-index.inv").exists());
     assert!(!hits.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn verify_fix_keeps_lsm_sparse_index_consistent() {
+    let (root, cache) = workspace(20);
+    run_json(root.path(), cache.path(), &["sync"]);
+
+    let before = run_json(root.path(), cache.path(), &["verify"]);
+    assert_eq!(before["all_passed"], true);
+    assert_eq!(before["index_state"]["sparse_indexed"], true);
+
+    std::fs::remove_file(root.path().join("note-000.md")).unwrap();
+    let repaired = run_json(root.path(), cache.path(), &["verify", "--fix"]);
+    assert_eq!(repaired["fixed"], true);
+    assert_eq!(repaired["all_passed"], true);
+    assert_eq!(repaired["index_state"]["sparse_indexed"], true);
+
+    let after = run_json(
+        root.path(),
+        cache.path(),
+        &["query", QUERIES[0], "-k", "20"],
+    );
+    assert_eq!(after[0]["index_state"]["sparse_indexed"], true);
+    assert!(after
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|hit| hit["path"] != "note-000.md"));
 }
