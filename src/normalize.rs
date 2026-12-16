@@ -1,70 +1,135 @@
 use crate::config::NormalizeConfig;
 
 pub fn normalize_text(text: &str, config: &NormalizeConfig) -> String {
-    let mut result = text.to_string();
-
-    if config.normalize_newlines {
-        result = result.replace("\r\n", "\n").replace('\r', "\n");
-    }
-
-    if config.strip_frontmatter {
-        result = strip_yaml_frontmatter(&result);
-    }
-
-    if config.strip_trailing_whitespace {
-        result = result
-            .lines()
-            .map(str::trim_end)
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    if config.collapse_whitespace {
-        result = collapse_spaces_and_tabs(&result);
-    }
-
-    result
-}
-
-fn strip_yaml_frontmatter(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n");
-    if !normalized.starts_with("---\n") {
+    if !config.normalize_newlines
+        && !config.strip_frontmatter
+        && !config.strip_trailing_whitespace
+        && !config.collapse_whitespace
+    {
         return text.to_string();
     }
 
-    let Some(end_pos) = normalized[4..].find("\n---") else {
-        return text.to_string();
+    let body = if config.strip_frontmatter {
+        strip_yaml_frontmatter_slice(text)
+    } else {
+        text
     };
 
-    let closing_start = 4 + end_pos + 1;
-    let closing_line_end = normalized[closing_start..]
-        .find('\n')
-        .map(|offset| closing_start + offset + 1)
-        .unwrap_or(normalized.len());
+    if !config.normalize_newlines
+        && !config.strip_trailing_whitespace
+        && !config.collapse_whitespace
+    {
+        return body.to_string();
+    }
 
-    normalized[closing_line_end..]
-        .strip_prefix('\n')
-        .unwrap_or(&normalized[closing_line_end..])
-        .to_string()
-}
-
-fn collapse_spaces_and_tabs(text: &str) -> String {
-    let mut collapsed = String::with_capacity(text.len());
+    let mut out = String::with_capacity(body.len());
     let mut prev_was_space = false;
+    let mut line_start = 0usize;
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
 
-    for ch in text.chars() {
-        if ch == ' ' || ch == '\t' {
-            if !prev_was_space {
-                collapsed.push(' ');
+    while i < bytes.len() {
+        let b = bytes[i];
+        if config.normalize_newlines && b == b'\r' {
+            if config.strip_trailing_whitespace {
+                trim_end_in_place(&mut out, line_start);
             }
-            prev_was_space = true;
-        } else {
+            out.push('\n');
+            line_start = out.len();
             prev_was_space = false;
-            collapsed.push(ch);
+            i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if b == b'\n' {
+            if config.strip_trailing_whitespace {
+                if !config.normalize_newlines && out.ends_with('\r') {
+                    out.pop();
+                }
+                trim_end_in_place(&mut out, line_start);
+            }
+            out.push('\n');
+            line_start = out.len();
+            prev_was_space = false;
+            i += 1;
+            continue;
+        }
+        if config.collapse_whitespace && (b == b' ' || b == b'\t') {
+            if !prev_was_space {
+                out.push(' ');
+                prev_was_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            out.push(b as char);
+            prev_was_space = false;
+            i += 1;
+        } else {
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            prev_was_space = false;
+            i += ch.len_utf8();
         }
     }
 
-    collapsed
+    if config.strip_trailing_whitespace {
+        if out.ends_with('\n') && !body.is_empty() {
+            out.pop();
+        } else {
+            if !config.normalize_newlines && out.ends_with('\r') {
+                out.pop();
+            }
+            trim_end_in_place(&mut out, line_start);
+        }
+    }
+
+    out
+}
+
+fn trim_end_in_place(out: &mut String, line_start: usize) {
+    let trimmed_len = out[line_start..].trim_end().len();
+    out.truncate(line_start + trimmed_len);
+}
+
+fn strip_yaml_frontmatter_slice(text: &str) -> &str {
+    let after_open = if let Some(rest) = text.strip_prefix("---\r\n") {
+        rest
+    } else if let Some(rest) = text.strip_prefix("---\n") {
+        rest
+    } else {
+        return text;
+    };
+
+    let mut offset = 0usize;
+    while offset <= after_open.len() {
+        let rest = &after_open[offset..];
+        let (line, next_offset) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], offset + pos + 1),
+            None => (rest, after_open.len()),
+        };
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        if line_no_cr.starts_with("---") {
+            let after_close = &after_open[next_offset..];
+            if let Some(stripped) = after_close.strip_prefix("\r\n") {
+                return stripped;
+            }
+            if let Some(stripped) = after_close.strip_prefix('\n') {
+                return stripped;
+            }
+            return after_close;
+        }
+        if next_offset == offset || next_offset >= after_open.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    text
 }
 
 #[cfg(test)]

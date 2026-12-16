@@ -19,8 +19,8 @@ use super::{
     SCORE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, TABLE_NAME,
     VECTOR_COLUMN,
 };
-use crate::bm25::score_bm25_scan;
 use crate::bm25::tokenizer::tokenize as bm25_tokenize;
+use crate::bm25::Bm25ScanScorer;
 use crate::error::{MinSyncError, Result};
 use crate::sparse::inverted::IndexBuilder;
 use crate::sparse::{SparseVector, TopK};
@@ -40,6 +40,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const RESCORE_CHUNK: usize = 512;
+const INSERT_SUB_BATCH: usize = 1024;
 const BM25_BACKFILL_BATCH: usize = 1024;
 const BM25_META_FILE: &str = "bm25-fts-meta.json";
 
@@ -236,13 +237,18 @@ impl LanceDbInner {
         } else {
             self.record_inserted_sources(&docs)?;
         }
-        let docs = dedupe_documents(docs);
-        let batch = docs_to_batch(&docs, self.dim, bm25_lang)?;
-        self.table
-            .add(batch)
-            .execute()
-            .await
-            .map_err(to_store_error)?;
+        let mut docs = dedupe_documents(docs);
+        while !docs.is_empty() {
+            let take = docs.len().min(INSERT_SUB_BATCH);
+            let chunk: Vec<Document> = docs.drain(..take).collect();
+            let batch = docs_to_batch(&chunk, self.dim, bm25_lang)?;
+            drop(chunk);
+            self.table
+                .add(batch)
+                .execute()
+                .await
+                .map_err(to_store_error)?;
+        }
         Ok(())
     }
 
@@ -383,22 +389,21 @@ impl LanceDbInner {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let batches: Vec<RecordBatch> = self
-            .table
-            .query()
-            .only_if(id_in_filter(ids.iter().map(String::as_str)))
-            .select(Select::Columns(vec!["id".to_string()]))
-            .execute()
-            .await
-            .map_err(to_store_error)?
-            .try_collect()
-            .await
-            .map_err(to_store_error)?;
         let mut found = HashSet::new();
-        for batch in &batches {
-            let column = string_col(batch, "id")?;
-            for row in 0..batch.num_rows() {
-                found.insert(column.value(row).to_string());
+        for chunk in ids.chunks(RESCORE_CHUNK) {
+            let mut stream = self
+                .table
+                .query()
+                .only_if(id_in_filter(chunk.iter().map(String::as_str)))
+                .select(Select::Columns(vec!["id".to_string()]))
+                .execute()
+                .await
+                .map_err(to_store_error)?;
+            while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
+                let column = string_col(&batch, "id")?;
+                for row in 0..batch.num_rows() {
+                    found.insert(column.value(row).to_string());
+                }
             }
         }
         Ok(found)
@@ -855,21 +860,49 @@ impl LanceDbInner {
         filter: Option<&Filter>,
         topk: usize,
     ) -> Result<Vec<(f32, String)>> {
-        let mut query = self.table.query().select(Select::columns(&["id", "text"]));
+        if topk == 0 || query_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = self.table.schema().await.map_err(to_store_error)?;
+        let has_tokens_col = schema.field_with_name(BM25_TOKENS_COLUMN).is_ok();
+        let reuse_stored_tokens = has_tokens_col
+            && match self.read_bm25_meta() {
+                Some(meta) => meta.language == language,
+                None => self.indexing.bm25_language == language,
+            };
+        let mut query = if reuse_stored_tokens {
+            self.table
+                .query()
+                .select(Select::columns(&["id", "text", BM25_TOKENS_COLUMN]))
+        } else {
+            self.table.query().select(Select::columns(&["id", "text"]))
+        };
         if let Some(filter) = filter {
             query = query.only_if(filter_to_sql(filter)?);
         }
         let mut stream = query.execute().await.map_err(to_store_error)?;
-        let mut docs: Vec<(String, Vec<String>)> = Vec::new();
+        let mut scorer = Bm25ScanScorer::new(query_tokens);
         while let Some(batch) = stream.try_next().await.map_err(to_store_error)? {
             let ids = string_col(&batch, "id")?;
             let texts = string_col(&batch, "text")?;
+            let stored_tokens = if reuse_stored_tokens {
+                Some(string_col(&batch, BM25_TOKENS_COLUMN)?)
+            } else {
+                None
+            };
             for row in 0..batch.num_rows() {
+                let id = ids.value(row);
+                if let Some(col) = stored_tokens {
+                    if !col.is_null(row) {
+                        scorer.observe_tokens(id, col.value(row).split_ascii_whitespace());
+                        continue;
+                    }
+                }
                 let tokens = bm25_tokenize(texts.value(row), language)?;
-                docs.push((ids.value(row).to_string(), tokens));
+                scorer.observe_tokens(id, tokens.iter().map(String::as_str));
             }
         }
-        Ok(score_bm25_scan(query_tokens, &docs, topk))
+        Ok(scorer.finish(topk))
     }
 
     async fn backfill_bm25_tokens(&self, language: &str, only_missing: bool) -> Result<usize> {
@@ -1208,6 +1241,7 @@ impl LanceDbInner {
         )
         .await?;
         maintain_scalar_indexes(&self.table).await?;
+        self.maintain_bm25_index(false).await?;
         self.prune().await
     }
 

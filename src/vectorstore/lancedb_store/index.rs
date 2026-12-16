@@ -1,5 +1,6 @@
 use super::{to_store_error, BM25_TOKENS_COLUMN, DISTANCE_TYPE, VECTOR_COLUMN};
 use crate::error::{MinSyncError, Result};
+use crate::hardware::Hardware;
 use lancedb::index::scalar::{BTreeIndexBuilder, FtsIndexBuilder};
 use lancedb::index::vector::IvfHnswSqIndexBuilder;
 use lancedb::index::Index;
@@ -153,8 +154,10 @@ pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
 }
 
 pub(super) fn compaction_options(target_rows: usize) -> CompactionOptions {
+    let hw = Hardware::probe();
     CompactionOptions {
         target_rows_per_fragment: target_rows,
+        num_threads: hw.compaction_num_threads(),
         ..CompactionOptions::default()
     }
 }
@@ -164,13 +167,8 @@ pub(super) async fn compact_if_fragmented(
     threshold: usize,
     target_rows: usize,
 ) -> Result<bool> {
-    let fragments = table
-        .stats()
-        .await
-        .map_err(to_store_error)?
-        .fragment_stats
-        .num_fragments;
-    if fragments < threshold {
+    let stats = table.stats().await.map_err(to_store_error)?.fragment_stats;
+    if stats.num_small_fragments < threshold {
         return Ok(false);
     }
     table
@@ -226,6 +224,7 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
 }
 
 fn bm25_fts_index() -> Index {
+    let hw = Hardware::probe();
     Index::FTS(
         FtsIndexBuilder::default()
             .base_tokenizer("whitespace".to_string())
@@ -235,8 +234,11 @@ fn bm25_fts_index() -> Index {
             .stem(false)
             .remove_stop_words(false)
             .ascii_folding(false)
-            .memory_limit_mb(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB)
-            .num_workers(DEFAULT_BM25_FTS_NUM_WORKERS),
+            .memory_limit_mb(
+                hw.bm25_fts_memory_limit_mb()
+                    .min(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB),
+            )
+            .num_workers(hw.bm25_fts_num_workers().min(DEFAULT_BM25_FTS_NUM_WORKERS)),
     )
 }
 

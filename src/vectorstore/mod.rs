@@ -67,6 +67,9 @@ pub trait VectorStore: Send + Sync {
     fn insert_new(&mut self, docs: &[Document]) -> Result<()> {
         self.upsert(docs)
     }
+    fn insert_new_owned(&mut self, docs: Vec<Document>) -> Result<()> {
+        self.insert_new(&docs)
+    }
     fn update(&mut self, updates: &[DocumentUpdate]) -> Result<()>;
     fn fetch(&self, ids: &[String]) -> Result<Vec<Document>>;
     fn fetch_embeddings_by_content_hash(

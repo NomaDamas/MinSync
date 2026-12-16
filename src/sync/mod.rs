@@ -621,6 +621,7 @@ impl MinSync {
             .checkpoint_every
             .unwrap_or(config.sync.checkpoint_every_files);
         let batch_files = config.sync.batch_files.max(1);
+        let batch_max_bytes = crate::hardware::Hardware::probe().sync_batch_max_bytes();
 
         let mut pending: Vec<(BatchItem, Option<String>)> = Vec::new();
         for change in &changes {
@@ -688,7 +689,22 @@ impl MinSync {
             } else {
                 usize::MAX
             };
-            let take = batch_files.min(room).min(pending.len() - cursor_at);
+            let max_take = batch_files.min(room).min(pending.len() - cursor_at);
+            let mut take = 0usize;
+            let mut batch_bytes = 0u64;
+            while take < max_take {
+                let (item, _) = &pending[cursor_at + take];
+                let file_bytes = new_manifest
+                    .files
+                    .get(&item.path)
+                    .map(|entry| entry.size)
+                    .unwrap_or(0);
+                if take > 0 && batch_bytes.saturating_add(file_bytes) > batch_max_bytes {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(file_bytes);
+                take += 1;
+            }
             let group = &pending[cursor_at..cursor_at + take];
             cursor_at += take;
 

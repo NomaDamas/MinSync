@@ -519,12 +519,16 @@ async fn prepare_file<'a>(
         .chunker
         .chunk(&text, &item.path)
         .map_err(at(FileStage::Chunk))?;
-    let chunk_texts: Vec<String> = chunks.iter().map(|chunk| chunk.text.clone()).collect();
-    let truncated = context
-        .embedder
-        .count_truncated(&chunk_texts)
-        .await
-        .map_err(at(FileStage::Truncate))?;
+    let truncated = if context.embedder.max_length().is_some() {
+        let chunk_texts: Vec<String> = chunks.iter().map(|chunk| chunk.text.clone()).collect();
+        context
+            .embedder
+            .count_truncated(&chunk_texts)
+            .await
+            .map_err(at(FileStage::Truncate))?
+    } else {
+        0
+    };
     if truncated > 0 {
         if let Some(max_length) = context.embedder.max_length() {
             tracing::warn!(
@@ -1029,10 +1033,11 @@ async fn commit(
     if !reused.is_empty() {
         context.store.update(&reused).map_err(&store_stage)?;
     }
+    let added_count = docs_to_embed.len();
     if !docs_to_embed.is_empty() {
         context
             .store
-            .insert_new(&docs_to_embed)
+            .insert_new_owned(docs_to_embed)
             .map_err(&store_stage)?;
     }
 
@@ -1044,7 +1049,7 @@ async fn commit(
     }
 
     result.chunks_updated += reused.len();
-    result.chunks_added += docs_to_embed.len();
+    result.chunks_added += added_count;
     result.chunks_deleted += chunks_deleted;
     result.chunks_truncated += truncated_total;
     Ok(())

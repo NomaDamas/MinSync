@@ -96,6 +96,54 @@ impl Hardware {
         self.is_apple_silicon() || !self.cuda_gpus.is_empty()
     }
 
+    pub fn is_low_spec(&self) -> bool {
+        self.cores <= 4 || self.total_ram_bytes.is_some_and(|bytes| bytes <= 8 * GIB)
+    }
+
+    pub fn bm25_fts_memory_limit_mb(&self) -> u64 {
+        match self.total_ram_bytes {
+            Some(bytes) if bytes <= 8 * GIB => 64,
+            Some(bytes) if bytes <= 16 * GIB => 128,
+            None if self.cores <= 4 => 64,
+            _ => 256,
+        }
+    }
+
+    pub fn bm25_fts_num_workers(&self) -> usize {
+        if self.is_low_spec() {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn compaction_num_threads(&self) -> Option<usize> {
+        if self.is_low_spec() {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    pub fn sync_batch_max_bytes(&self) -> u64 {
+        match self.total_ram_bytes {
+            Some(bytes) if bytes <= 8 * GIB => 8 * 1024 * 1024,
+            Some(bytes) if bytes <= 16 * GIB => 16 * 1024 * 1024,
+            None if self.cores <= 4 => 8 * 1024 * 1024,
+            _ => 32 * 1024 * 1024,
+        }
+    }
+
+    pub fn tokio_worker_threads(&self) -> usize {
+        if self.cores <= 2 {
+            1
+        } else if self.cores <= 4 {
+            2
+        } else {
+            self.cores.saturating_sub(1).clamp(2, 4)
+        }
+    }
+
     pub fn recommend(&self) -> HardwareProfile {
         let Some(ram_bytes) = self.total_ram_bytes else {
             return if self.has_accelerator() {
