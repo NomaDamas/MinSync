@@ -175,6 +175,10 @@ impl VectorStore for LanceDbStore {
         self.request(|resp| Command::InsertNew(docs.to_vec(), resp))
     }
 
+    fn insert_new_owned(&mut self, docs: Vec<Document>) -> Result<()> {
+        self.request(|resp| Command::InsertNew(docs, resp))
+    }
+
     fn existing_ids(&self, ids: &[String]) -> Result<std::collections::HashSet<String>> {
         self.request(|resp| Command::ExistingIds(ids.to_vec(), resp))
     }
