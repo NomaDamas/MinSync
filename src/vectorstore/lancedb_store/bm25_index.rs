@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const FILE_NAME: &str = "bm25-index.inv";
 
-pub(super) const DEFAULT_MIN_ROWS: usize = 64;
+pub(super) const DEFAULT_MIN_ROWS: usize = 1;
 
 pub(super) fn index_path(store_dir: &Path) -> PathBuf {
     store_dir.join(FILE_NAME)

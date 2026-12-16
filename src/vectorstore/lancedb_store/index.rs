@@ -168,13 +168,17 @@ pub(super) fn compaction_options(target_rows: usize) -> CompactionOptions {
     }
 }
 
+pub(super) async fn needs_compaction(table: &Table, threshold: usize) -> Result<bool> {
+    let stats = table.stats().await.map_err(to_store_error)?.fragment_stats;
+    Ok(stats.num_small_fragments >= threshold)
+}
+
 pub(super) async fn compact_if_fragmented(
     table: &Table,
     threshold: usize,
     target_rows: usize,
 ) -> Result<bool> {
-    let stats = table.stats().await.map_err(to_store_error)?.fragment_stats;
-    if stats.num_small_fragments < threshold {
+    if !needs_compaction(table, threshold).await? {
         return Ok(false);
     }
     table
@@ -323,7 +327,14 @@ pub(super) async fn maintain_bm25_fts_index(
     }
 }
 
-pub(super) async fn bm25_fts_segment_count(table: &Table) -> Result<Option<u32>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bm25FtsInfo {
+    pub segments: u32,
+    pub indexed_rows: usize,
+    pub unindexed_rows: usize,
+}
+
+pub(super) async fn bm25_fts_info(table: &Table) -> Result<Option<Bm25FtsInfo>> {
     let indices = table.list_indices().await.map_err(to_store_error)?;
     let Some(index) = indices.into_iter().find(|index| {
         index
@@ -337,25 +348,17 @@ pub(super) async fn bm25_fts_segment_count(table: &Table) -> Result<Option<u32>>
         .index_stats(&index.name)
         .await
         .map_err(to_store_error)?;
-    Ok(Some(stats.and_then(|s| s.num_indices).unwrap_or(1)))
+    Ok(stats.map(|s| Bm25FtsInfo {
+        segments: s.num_indices.unwrap_or(1),
+        indexed_rows: s.num_indexed_rows,
+        unindexed_rows: s.num_unindexed_rows,
+    }))
 }
 
 pub(super) async fn bm25_fts_index_ready(table: &Table) -> Result<bool> {
-    let indices = table.list_indices().await.map_err(to_store_error)?;
-    let Some(index) = indices.into_iter().find(|index| {
-        index
-            .columns
-            .iter()
-            .any(|column| column == BM25_TOKENS_COLUMN)
-    }) else {
-        return Ok(false);
-    };
-    let stats = table
-        .index_stats(&index.name)
-        .await
-        .map_err(to_store_error)?;
-    Ok(stats
-        .map(|s| s.num_indexed_rows > 0 && s.num_unindexed_rows == 0)
+    Ok(bm25_fts_info(table)
+        .await?
+        .map(|info| info.indexed_rows > 0 && info.unindexed_rows == 0)
         .unwrap_or(false))
 }
 

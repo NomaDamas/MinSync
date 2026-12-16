@@ -247,33 +247,17 @@ fn bm25_multilingual_search_works_across_en_ko_ja_zh_ar_and_identifiers() {
         via_index.push(ranked(&res));
     }
 
-    // Disable on-disk BM25 index and verify exact score parity with scan
-    // (exhaustive per-language parity is also verified in-process in store_index_tests).
     set_bm25_index_options(root.path(), false, 1);
-    for ((query, _), expected_ranking) in cases.iter().zip(&via_index).take(3) {
+    for (query, _) in cases.iter().take(3) {
         let res = run_json(
             root.path(),
             cache.path(),
             &["query", query, "--mode", "bm25"],
         );
-        assert_eq!(res[0]["index_state"]["bm25_indexed"], false);
-        let got = ranked(&res);
-        assert_eq!(
-            got.len(),
-            expected_ranking.len(),
-            "hit count mismatch for {query:?}"
+        assert!(
+            res.as_array().unwrap().is_empty(),
+            "disabled bm25 index must return empty without full scan for {query:?}: {res}"
         );
-        for ((got_id, got_score), (want_id, want_score)) in got.iter().zip(expected_ranking.iter())
-        {
-            assert_eq!(
-                got_id, want_id,
-                "bm25 fts vs scan doc mismatch for {query:?}"
-            );
-            assert!(
-                (got_score - want_score).abs() < 1e-3,
-                "bm25 fts vs scan score mismatch for {query:?}: {got_score} vs {want_score}"
-            );
-        }
     }
 
     // Switching [bm25].language in config.toml triggers bm25-index.inv rebuild on next sync.
@@ -453,7 +437,11 @@ async fn all_three_retrievers_dense_splade_and_bm25_run_simultaneously_for_ltr()
     assert_eq!(sync["sparse_encoded"], 3);
     assert_eq!(sync["partial"], false);
 
-    assert!(root.path().join(".minsync/store/sparse-index.inv").exists());
+    assert!(root
+        .path()
+        .join(".minsync/store/sparse-index/manifest.json")
+        .exists());
+    assert!(!root.path().join(".minsync/store/sparse-index.inv").exists());
     assert!(!root.path().join(".minsync/store/bm25-index.inv").exists());
 
     let query = "semantic_alpha w1 w2 환불";
@@ -661,6 +649,45 @@ fn hardware_auto_selects_safe_retriever_plan_for_low_mid_and_high_spec_machines(
     let hits = run_json(root.path(), cache.path(), &["query", "환불 정책"]);
     assert_eq!(hits[0]["path"], "note.md");
     assert_eq!(hits[0]["mode"], "bm25");
+    assert_eq!(hits[0]["index_state"]["bm25_indexed"], true);
+}
+
+#[test]
+fn interrupted_and_resumed_sync_converges_bm25_and_sparse_idempotently() {
+    let root = tempfile::tempdir().expect("workspace");
+    let cache = tempfile::tempdir().expect("empty cache");
+
+    std::fs::write(root.path().join("first.md"), "alphafirst 환불 정책\n").unwrap();
+    run_json(
+        root.path(),
+        cache.path(),
+        &["init", "--embedder", "none", "--sparse", "none"],
+    );
+    run_json(root.path(), cache.path(), &["sync"]);
+
+    std::fs::write(root.path().join("second.md"), "betasecond 배송 안내\n").unwrap();
+    let cfg = Config::load(&root.path().join(".minsync/config.toml")).unwrap();
+    minsync::state::Transaction::new(&cfg.source_id, "interrupted-token", None, "sha256:pending")
+        .save(&root.path().join(".minsync/txn.json"))
+        .unwrap();
+
+    let during = run_json(root.path(), cache.path(), &["query", "alphafirst"]);
+    assert_eq!(during[0]["path"], "first.md");
+    assert_eq!(during[0]["index_state"]["bm25_indexed"], true);
+
+    let missing_yet = run_json(root.path(), cache.path(), &["query", "betasecond"]);
+    assert!(missing_yet.as_array().unwrap().is_empty());
+
+    let resumed = run_json(root.path(), cache.path(), &["sync"]);
+    assert_eq!(resumed["files_processed"], 1);
+    assert_eq!(resumed["partial"], false);
+
+    let after = run_json(root.path(), cache.path(), &["query", "betasecond"]);
+    assert_eq!(after[0]["path"], "second.md");
+    assert_eq!(after[0]["index_state"]["bm25_indexed"], true);
+
+    let idempotent = run_json(root.path(), cache.path(), &["sync"]);
+    assert_eq!(idempotent["already_up_to_date"], true);
 }
 
 #[test]

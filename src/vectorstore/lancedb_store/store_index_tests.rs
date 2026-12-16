@@ -256,8 +256,8 @@ fn a_damaged_index_file_falls_back_to_the_scan() {
     let query = sv(&[(3, 1.0), (9, 1.0)]);
     let want = ranked(&store.query_sparse("m", &query, None, 10).expect("good"));
 
-    let file = sparse_index::index_path(dir.path());
-    let bytes = std::fs::read(&file).expect("the index file exists");
+    let file = sparse_index::manifest_path(dir.path());
+    let bytes = std::fs::read(&file).expect("the manifest file exists");
     std::fs::write(&file, &bytes[..bytes.len() / 2]).expect("truncate it");
 
     let got = ranked(&store.query_sparse("m", &query, None, 10).expect("fallback"));
@@ -310,7 +310,8 @@ fn turning_the_option_off_removes_the_index_and_scans() {
     let mut store = plain_scan_store(dir.path());
     store.flush().expect("flush with the option off");
 
-    assert!(!sparse_index::index_path(dir.path()).exists());
+    assert!(!sparse_index::manifest_path(dir.path()).exists());
+    assert!(!sparse_index::legacy_index_path(dir.path()).exists());
     assert!(!store
         .query_sparse("m", &sv(&[(3, 1.0)]), None, 5)
         .expect("scan")
@@ -416,7 +417,8 @@ fn bm25_fts_index_coexists_with_sparse_and_matches_scan() {
 
     assert!(store.sparse_index_ready().expect("sparse ready"));
     assert!(store.bm25_index_ready().expect("bm25 ready"));
-    assert!(dir.path().join("sparse-index.inv").exists());
+    assert!(sparse_index::manifest_path(dir.path()).exists());
+    assert!(!dir.path().join("sparse-index.inv").exists());
     assert!(!dir.path().join("bm25-index.inv").exists());
     assert!(store
         .index_names()
@@ -428,7 +430,7 @@ fn bm25_fts_index_coexists_with_sparse_and_matches_scan() {
     assert!(state.sparse_indexed);
     assert!(state.bm25_indexed);
 
-    let scan_store = LanceDbStore::open_with_indexing(
+    let disabled_reader = LanceDbStore::open_with_indexing(
         dir.path(),
         4,
         IndexingConfig {
@@ -437,8 +439,24 @@ fn bm25_fts_index_coexists_with_sparse_and_matches_scan() {
             ..IndexingConfig::default()
         },
     )
-    .expect("open scan store");
-    assert!(!scan_store.bm25_index_ready().expect("scan has no index"));
+    .expect("open disabled bm25 store");
+    assert!(!disabled_reader
+        .bm25_index_ready()
+        .expect("disabled not ready"));
+    assert!(disabled_reader
+        .query_bm25("Rust BM25", "multilingual", None, 10)
+        .expect("disabled bm25 returns empty without scanning")
+        .is_empty());
+
+    let tokenized_corpus: Vec<(String, Vec<String>)> = docs
+        .iter()
+        .map(|d| {
+            (
+                d.id.clone(),
+                crate::bm25::tokenizer::tokenize(&d.text, "multilingual").expect("tokenize"),
+            )
+        })
+        .collect();
 
     let src_filter = Filter::Eq("source_id".into(), "source-1".into());
     for query_text in [
@@ -453,27 +471,26 @@ fn bm25_fts_index_coexists_with_sparse_and_matches_scan() {
         let indexed = store
             .query_bm25(query_text, "multilingual", Some(&src_filter), 10)
             .expect("indexed bm25");
-        let scanned = scan_store
-            .query_bm25(query_text, "multilingual", Some(&src_filter), 10)
-            .expect("scan bm25");
+        let qtokens = crate::bm25::tokenizer::tokenize(query_text, "multilingual").unwrap();
+        let oracle = crate::bm25::score_bm25_scan(&qtokens, &tokenized_corpus, 10);
         assert!(!indexed.is_empty(), "expected hits for {query_text:?}");
         assert_eq!(
             indexed.len(),
-            scanned.len(),
+            oracle.len(),
             "hit count mismatch for {query_text:?}"
         );
         assert_eq!(
-            indexed[0].doc_id, scanned[0].doc_id,
+            indexed[0].doc_id, oracle[0].1,
             "bm25 top-1 mismatch for {query_text:?}"
         );
-        for (a, b) in indexed.iter().zip(scanned.iter()) {
+        for (a, (oracle_score, oracle_id)) in indexed.iter().zip(oracle.iter()) {
             assert!(
-                (a.score - b.score).abs() < 1e-3,
-                "bm25 score mismatch for {query_text:?} ({} vs {}): fts={} scan={}",
+                (a.score - oracle_score).abs() < 1e-3,
+                "bm25 score mismatch for {query_text:?} ({} vs {}): fts={} oracle={}",
                 a.doc_id,
-                b.doc_id,
+                oracle_id,
                 a.score,
-                b.score
+                oracle_score
             );
         }
     }
@@ -656,4 +673,562 @@ fn legacy_bm25_sidecar_is_removed_and_backfilled_to_lancedb_fts() {
         .expect("query migrated ko");
     assert_eq!(hit.len(), 1);
     assert_eq!(hit[0].doc_id, "old-1");
+}
+
+#[test]
+fn bm25_query_before_fts_exists_returns_empty_without_scanning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open store");
+    store
+        .insert_new(&[Document {
+            id: "u1".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: "unindexed_unique_token rust engine".to_string(),
+            source_id: "source-1".to_string(),
+            path: "u1.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-u1".to_string(),
+            seen_token: "t".to_string(),
+        }])
+        .expect("insert");
+
+    assert!(!store.bm25_index_ready().expect("not ready before flush"));
+    assert!(!store.index_state().expect("state").bm25_indexed);
+    let hits = store
+        .query_bm25("unindexed_unique_token", "multilingual", None, 5)
+        .expect("query before fts returns empty");
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn bm25_query_during_partial_checkpoint_serves_committed_snapshot_idempotently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open store");
+
+    store
+        .insert_new(&[Document {
+            id: "c1".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: "alphacommitted sharedword".to_string(),
+            source_id: "source-1".to_string(),
+            path: "c1.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-c1".to_string(),
+            seen_token: "t".to_string(),
+        }])
+        .expect("insert batch 1");
+    store.checkpoint().expect("checkpoint 1");
+    assert!(store.bm25_index_ready().expect("ready after checkpoint 1"));
+
+    store
+        .insert_new(&[Document {
+            id: "c2".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: "betaunindexed sharedword".to_string(),
+            source_id: "source-1".to_string(),
+            path: "c2.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-c2".to_string(),
+            seen_token: "t".to_string(),
+        }])
+        .expect("insert batch 2");
+
+    assert!(!store.bm25_index_ready().expect("unindexed rows pending"));
+    let committed_hits = store
+        .query_bm25("alphacommitted", "multilingual", None, 5)
+        .expect("committed snapshot query");
+    assert_eq!(committed_hits.len(), 1);
+    assert_eq!(committed_hits[0].doc_id, "c1");
+
+    let unindexed_hits = store
+        .query_bm25("betaunindexed", "multilingual", None, 5)
+        .expect("fast_search excludes unindexed rows");
+    assert!(unindexed_hits.is_empty());
+
+    store.checkpoint().expect("checkpoint 2");
+    assert!(!store
+        .bm25_index_ready()
+        .expect("small delta deferred below checkpoint threshold"));
+    let deferred_hits = store
+        .query_bm25("betaunindexed", "multilingual", None, 5)
+        .expect("fast_search keeps serving committed snapshot");
+    assert!(deferred_hits.is_empty());
+
+    store.flush().expect("flush commits deferred delta");
+    assert!(store.bm25_index_ready().expect("ready after flush"));
+    let beta_hits = store
+        .query_bm25("betaunindexed", "multilingual", None, 5)
+        .expect("beta now indexed");
+    assert_eq!(beta_hits.len(), 1);
+    assert_eq!(beta_hits[0].doc_id, "c2");
+
+    store.checkpoint().expect("idempotent checkpoint");
+    store.flush().expect("idempotent flush");
+    let shared_hits = store
+        .query_bm25("sharedword", "multilingual", None, 5)
+        .expect("both docs indexed");
+    assert_eq!(shared_hits.len(), 2);
+}
+
+#[test]
+fn bm25_filtered_queries_work_across_multi_segment_fts_and_multi_source_without_scan() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open store");
+
+    for batch in 0..6 {
+        let source = if batch % 2 == 0 {
+            "source-a"
+        } else {
+            "source-b"
+        };
+        let docs: Vec<Document> = (0..5)
+            .map(|i| Document {
+                id: format!("m-{batch:02}-{i:02}"),
+                embedding: vec![1.0, 0.0, 0.0, 0.0],
+                text: format!("common_keyword batch_{batch} item_{i} 환불 정책"),
+                source_id: source.to_string(),
+                path: format!("b{batch:02}/doc-{i}.md"),
+                chunk_schema_id: "schema-1".to_string(),
+                chunk_type: "text".to_string(),
+                heading_path: String::new(),
+                content_hash: format!("h-{batch}-{i}"),
+                seen_token: "t".to_string(),
+            })
+            .collect();
+        store.insert_new(&docs).expect("insert batch");
+        store.flush().expect("incremental fts append");
+    }
+
+    let src_a = Filter::Eq("source_id".into(), "source-a".into());
+    let hits_a = store
+        .query_bm25("common_keyword", "multilingual", Some(&src_a), 20)
+        .expect("filtered source-a");
+    assert_eq!(hits_a.len(), 15);
+    assert!(hits_a.iter().all(|h| h.path.starts_with("b00/")
+        || h.path.starts_with("b02/")
+        || h.path.starts_with("b04/")));
+
+    let src_b = Filter::Eq("source_id".into(), "source-b".into());
+    let hits_b = store
+        .query_bm25("환불", "multilingual", Some(&src_b), 20)
+        .expect("filtered source-b");
+    assert_eq!(hits_b.len(), 15);
+    assert!(hits_b.iter().all(|h| h.path.starts_with("b01/")
+        || h.path.starts_with("b03/")
+        || h.path.starts_with("b05/")));
+
+    let exact_path = Filter::And(vec![
+        src_b,
+        Filter::Eq("path".into(), "b05/doc-3.md".into()),
+    ]);
+    let single = store
+        .query_bm25("common_keyword", "multilingual", Some(&exact_path), 5)
+        .expect("selective multi-segment postfilter");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].doc_id, "m-05-03");
+
+    let empty = store
+        .query_bm25(
+            "common_keyword",
+            "multilingual",
+            Some(&Filter::In("path".into(), vec!["missing.md".into()])),
+            5,
+        )
+        .expect("non-matching filter");
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn bm25_tiny_one_row_and_empty_token_tables_index_cleanly_by_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = LanceDbStore::open_with_indexing(
+        dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open store");
+    store
+        .insert_new(&[Document {
+            id: "tiny-1".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: "환불 정책 안내".to_string(),
+            source_id: "source-1".to_string(),
+            path: "tiny.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-tiny".to_string(),
+            seen_token: "t".to_string(),
+        }])
+        .expect("insert 1 row");
+    store.flush().expect("flush builds fts for 1 row");
+    assert!(store.bm25_index_ready().expect("1-row fts ready"));
+    let hits = store
+        .query_bm25("환불", "multilingual", None, 5)
+        .expect("query 1-row fts");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].doc_id, "tiny-1");
+
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let mut punct_store = LanceDbStore::open_with_indexing(
+        dir2.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open punct store");
+    punct_store
+        .insert_new(&[Document {
+            id: "p1".to_string(),
+            embedding: vec![1.0, 0.0, 0.0, 0.0],
+            text: "!!! --- ...".to_string(),
+            source_id: "source-1".to_string(),
+            path: "punct.md".to_string(),
+            chunk_schema_id: "schema-1".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: "h-p1".to_string(),
+            seen_token: "t".to_string(),
+        }])
+        .expect("insert punct row");
+    punct_store.flush().expect("flush empty-token row");
+    assert!(punct_store
+        .query_bm25("anything", "multilingual", None, 5)
+        .expect("query empty-token fts")
+        .is_empty());
+}
+
+#[test]
+fn sparse_lsm_incremental_segments_append_update_delete_and_auto_compact() {
+    let (dir, mut store) = indexed_store();
+    let legacy = sparse_index::legacy_index_path(dir.path());
+    std::fs::write(&legacy, b"legacy sparse bytes").expect("write legacy");
+
+    let mut seg1_file = None;
+    for batch in 0..18 {
+        let docs: Vec<Document> = (0..10)
+            .map(|i| doc(&format!("b{batch:02}-d{i:02}"), &format!("b{batch:02}.txt")))
+            .collect();
+        store.insert_new(&docs).expect("insert batch");
+        let rows: Vec<(String, SparseVector)> = docs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                (
+                    d.id.clone(),
+                    sv(&[
+                        ((batch % 7 + 1) as u32, 1.0 + i as f32 * 0.25),
+                        ((batch * 10 + i + 20) as u32, 2.0),
+                    ]),
+                )
+            })
+            .collect();
+        store.set_sparse("m", &rows).expect("set sparse");
+        store.flush().expect("incremental flush");
+        assert!(store.sparse_index_ready().expect("ready"));
+
+        let manifest = sparse_index::read_manifest(dir.path()).expect("manifest");
+        if batch == 0 {
+            assert!(!legacy.exists());
+            assert_eq!(manifest.segments.len(), 1);
+            seg1_file = Some(manifest.segments[0].file.clone());
+        } else if batch < sparse_index::DEFAULT_MAX_SEGMENTS - 1 {
+            assert_eq!(manifest.segments.len(), batch + 1);
+            assert_eq!(
+                Some(manifest.segments[0].file.as_str()),
+                seg1_file.as_deref()
+            );
+        } else if batch == sparse_index::DEFAULT_MAX_SEGMENTS - 1 {
+            assert_eq!(manifest.segments.len(), 1);
+            assert_eq!(manifest.total_dead(), 0);
+        }
+    }
+
+    store
+        .set_sparse(
+            "m",
+            &[("b00-d00".to_string(), sv(&[(1, 99.0), (500, 4.0)]))],
+        )
+        .expect("overwrite existing doc");
+    store
+        .delete_by_filter(&Filter::Eq("path".into(), "b01.txt".into()))
+        .expect("delete batch 1");
+    store.flush().expect("flush update and delete");
+
+    let scan = plain_scan_store(dir.path());
+    for query in [
+        sv(&[(1, 1.0), (2, 0.5)]),
+        sv(&[(500, 1.0)]),
+        sv(&[(30, 1.0), (195, 1.0)]),
+    ] {
+        let indexed = store.query_sparse("m", &query, None, 20).expect("indexed");
+        let scanned = scan.query_sparse("m", &query, None, 20).expect("scan");
+        assert_eq!(ranked(&indexed), ranked(&scanned));
+    }
+
+    store.optimize().expect("optimize compacts segments");
+    let compacted = sparse_index::read_manifest(dir.path()).expect("manifest after optimize");
+    assert_eq!(compacted.segments.len(), 1);
+    assert_eq!(compacted.total_dead(), 0);
+    assert_eq!(compacted.live_rows(), 170);
+
+    let seg_files: Vec<String> = std::fs::read_dir(sparse_index::index_dir(dir.path()))
+        .expect("read sparse-index dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".inv"))
+        .collect();
+    assert_eq!(seg_files, vec![compacted.segments[0].file.clone()]);
+}
+
+#[test]
+fn sparse_lsm_mid_sync_reader_serves_committed_segments_without_full_rebuild() {
+    let (dir, mut writer) = indexed_store();
+    let batch1_docs: Vec<Document> = (0..20)
+        .map(|i| doc(&format!("p1-{i:02}"), "p1.txt"))
+        .collect();
+    writer.insert_new(&batch1_docs).expect("insert batch 1");
+    let batch1_rows: Vec<(String, SparseVector)> = batch1_docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.id.clone(), sv(&[(10, 1.0 + i as f32)])))
+        .collect();
+    writer
+        .set_sparse("m", &batch1_rows)
+        .expect("sparse batch 1");
+    writer.checkpoint().expect("checkpoint commits segment 1");
+
+    let batch2_docs: Vec<Document> = (0..20)
+        .map(|i| doc(&format!("p2-{i:02}"), "p2.txt"))
+        .collect();
+    writer.insert_new(&batch2_docs).expect("insert batch 2");
+    let batch2_rows: Vec<(String, SparseVector)> = batch2_docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.id.clone(), sv(&[(20, 1.0 + i as f32)])))
+        .collect();
+    writer
+        .set_sparse("m", &batch2_rows)
+        .expect("sparse batch 2");
+
+    let reader = LanceDbStore::open_readonly(
+        dir.path(),
+        4,
+        IndexingConfig {
+            sparse_index_min_rows: 1,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open mid-sync reader");
+    let committed_hits = reader
+        .query_sparse("m", &sv(&[(10, 1.0)]), None, 5)
+        .expect("reader serves committed segment");
+    assert_eq!(committed_hits.len(), 5);
+    assert_eq!(committed_hits[0].doc_id, "p1-19");
+
+    writer.flush().expect("writer commits segment 2");
+    let fresh_reader = LanceDbStore::open_readonly(
+        dir.path(),
+        4,
+        IndexingConfig {
+            sparse_index_min_rows: 1,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open fresh reader");
+    let batch2_hits = fresh_reader
+        .query_sparse("m", &sv(&[(20, 1.0)]), None, 5)
+        .expect("fresh reader sees segment 2");
+    assert_eq!(batch2_hits.len(), 5);
+    assert_eq!(batch2_hits[0].doc_id, "p2-19");
+}
+
+#[test]
+fn sparse_lsm_multi_source_filtered_queries_match_scan() {
+    let (dir, mut store) = indexed_store();
+    let mut docs = Vec::new();
+    for i in 0..40 {
+        let mut d = doc(&format!("ms-{i:03}"), &format!("p{}.txt", i % 4));
+        d.source_id = if i % 2 == 0 {
+            "source-a".to_string()
+        } else {
+            "source-b".to_string()
+        };
+        docs.push(d);
+    }
+    store.insert_new(&docs).expect("insert multi-source");
+    let rows: Vec<(String, SparseVector)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            (
+                d.id.clone(),
+                sv(&[(1, (i + 1) as f32), ((i % 5 + 2) as u32, 3.0)]),
+            )
+        })
+        .collect();
+    store.set_sparse("m", &rows).expect("set sparse");
+    store.flush().expect("flush");
+    assert!(store.sparse_index_ready().expect("ready"));
+
+    let scan = plain_scan_store(dir.path());
+    let query = sv(&[(1, 1.0), (3, 2.0)]);
+    for filter in [
+        Filter::Eq("source_id".into(), "source-a".into()),
+        Filter::Eq("source_id".into(), "source-b".into()),
+        Filter::And(vec![
+            Filter::Eq("source_id".into(), "source-a".into()),
+            Filter::Eq("path".into(), "p2.txt".into()),
+        ]),
+    ] {
+        let indexed = store
+            .query_sparse("m", &query, Some(&filter), 10)
+            .expect("indexed");
+        let scanned = scan
+            .query_sparse("m", &query, Some(&filter), 10)
+            .expect("scan");
+        assert_eq!(ranked(&indexed), ranked(&scanned), "{filter:?}");
+    }
+}
+
+#[test]
+fn sparse_lsm_incremental_flush_benchmark_10x200_rows() {
+    let batches = 10usize;
+    let per_batch = 200usize;
+    let mut state = 0x517C_C1B7_2722_0A95u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state >> 33
+    };
+
+    type BatchPair = (Vec<Document>, Vec<(String, SparseVector)>);
+    let mut all_batches: Vec<BatchPair> = Vec::new();
+    for b in 0..batches {
+        let docs: Vec<Document> = (0..per_batch)
+            .map(|i| doc(&format!("g{b:02}-{i:04}"), &format!("b{b:02}.txt")))
+            .collect();
+        let rows: Vec<(String, SparseVector)> = docs
+            .iter()
+            .map(|d| {
+                let pairs: Vec<(u32, f32)> = (0..24)
+                    .map(|_| ((next() % 2000) as u32, (next() % 500 + 1) as f32 / 100.0))
+                    .collect();
+                (d.id.clone(), sv(&pairs))
+            })
+            .collect();
+        all_batches.push((docs, rows));
+    }
+
+    let inc_dir = tempfile::tempdir().expect("inc tempdir");
+    let mut inc_store = LanceDbStore::open_with_indexing(
+        inc_dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            bm25_inverted_index: false,
+            sparse_index_min_rows: 1,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open inc store");
+
+    let mut inc_flush_total = std::time::Duration::ZERO;
+    let mut seg1_mtime = None;
+    for (b, (docs, rows)) in all_batches.iter().enumerate() {
+        inc_store.insert_new(docs).expect("insert");
+        inc_store.set_sparse("m", rows).expect("set sparse");
+        let start = std::time::Instant::now();
+        inc_store.flush().expect("incremental flush");
+        inc_flush_total += start.elapsed();
+        let manifest = sparse_index::read_manifest(inc_dir.path()).expect("manifest");
+        assert_eq!(manifest.segments.len(), b + 1);
+        let seg1_path = sparse_index::index_dir(inc_dir.path()).join(&manifest.segments[0].file);
+        let mtime = std::fs::metadata(&seg1_path).unwrap().modified().unwrap();
+        if b == 0 {
+            seg1_mtime = Some(mtime);
+        } else {
+            assert_eq!(Some(mtime), seg1_mtime);
+        }
+    }
+
+    let full_dir = tempfile::tempdir().expect("full tempdir");
+    let mut full_store = LanceDbStore::open_with_indexing(
+        full_dir.path(),
+        4,
+        IndexingConfig {
+            build_ann_index: false,
+            bm25_inverted_index: false,
+            sparse_index_min_rows: 1,
+            ..IndexingConfig::default()
+        },
+    )
+    .expect("open full store");
+
+    let mut full_rebuild_total = std::time::Duration::ZERO;
+    for (docs, rows) in &all_batches {
+        full_store.insert_new(docs).expect("insert");
+        full_store.set_sparse("m", rows).expect("set sparse");
+        let _ = sparse_index::remove(full_dir.path());
+        let start = std::time::Instant::now();
+        full_store.flush().expect("full rebuild flush");
+        full_rebuild_total += start.elapsed();
+    }
+
+    let query = sv(&[(10, 1.0), (250, 2.0), (999, 1.5), (1500, 0.8)]);
+    let scan = plain_scan_store(inc_dir.path());
+    assert_eq!(
+        ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
+        ranked(&scan.query_sparse("m", &query, None, 20).expect("scan"))
+    );
+    assert_eq!(
+        ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
+        ranked(
+            &full_store
+                .query_sparse("m", &query, None, 20)
+                .expect("full")
+        )
+    );
+    eprintln!(
+        "sparse_lsm_bench 10x200 rows: incremental_flush={:?} full_rebuild_flush={:?} speedup={:.2}x",
+        inc_flush_total,
+        full_rebuild_total,
+        full_rebuild_total.as_secs_f64() / inc_flush_total.as_secs_f64().max(1e-9)
+    );
 }
