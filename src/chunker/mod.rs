@@ -15,6 +15,50 @@ pub trait Chunker: Send + Sync {
 use crate::config::Config;
 use crate::error::MinSyncError;
 
+pub(crate) fn is_table_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('|') && count_unescaped_pipes(trimmed) >= 2
+}
+
+pub(crate) fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(inner) = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('|')) else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    inner.split('|').all(|cell| {
+        let cell = cell.trim();
+        let dashes = cell
+            .strip_prefix(':')
+            .unwrap_or(cell)
+            .strip_suffix(':')
+            .unwrap_or(cell.strip_prefix(':').unwrap_or(cell));
+        !dashes.is_empty() && dashes.bytes().all(|byte| byte == b'-')
+    })
+}
+
+pub(crate) fn min_table_row_budget(budget: usize) -> usize {
+    (budget / 4).clamp(1, 32)
+}
+
+fn count_unescaped_pipes(text: &str) -> usize {
+    let mut count = 0;
+    let mut backslashes = 0usize;
+    for byte in text.bytes() {
+        if byte == b'\\' {
+            backslashes += 1;
+        } else {
+            if byte == b'|' && backslashes.is_multiple_of(2) {
+                count += 1;
+            }
+            backslashes = 0;
+        }
+    }
+    count
+}
+
 pub fn create_chunker(config: &Config) -> Result<Box<dyn Chunker>> {
     match config.chunker.id.as_str() {
         "recursive" => Ok(Box::new(recursive::RecursiveChunker::from_config(

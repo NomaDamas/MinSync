@@ -1,5 +1,5 @@
 use crate::chunker::heading::HeadingContext;
-use crate::chunker::Chunker;
+use crate::chunker::{is_table_line, is_table_separator, min_table_row_budget, Chunker};
 use crate::error::Result;
 use crate::types::Chunk;
 use chunk::{merge_splits, IncludeDelim, PatternSplitter};
@@ -121,42 +121,93 @@ impl RecursiveChunker {
 
     fn chunk_table(&self, table: &str) -> Vec<Chunk> {
         let lines: Vec<&str> = table.split_inclusive('\n').collect();
-        let has_header = lines
-            .get(1)
-            .is_some_and(|separator| is_table_separator(separator));
-        if !has_header {
-            return lines
-                .into_iter()
-                .flat_map(|line| self.hard_cap(line))
-                .map(chunk)
-                .collect();
+        let mut chunks = Vec::new();
+        let mut index = 0;
+        while index < lines.len() {
+            if lines
+                .get(index + 1)
+                .is_some_and(|separator| is_table_separator(separator))
+            {
+                let mut end = index + 2;
+                while end < lines.len() {
+                    if lines
+                        .get(end + 1)
+                        .is_some_and(|separator| is_table_separator(separator))
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+                chunks.extend(self.chunk_single_table(&lines[index..end]));
+                index = end;
+            } else {
+                chunks.extend(self.hard_cap(lines[index]).into_iter().map(chunk));
+                index += 1;
+            }
+        }
+        chunks
+    }
+
+    fn chunk_single_table(&self, lines: &[&str]) -> Vec<Chunk> {
+        let header = format!("{}{}", lines[0], lines[1]);
+        if lines.len() == 2 {
+            return self.hard_cap(&header).into_iter().map(chunk).collect();
         }
 
-        let header = format!("{}{}", lines[0], lines[1]);
-        let mut chunks = Vec::new();
-        let mut current = header.clone();
-        for row in &lines[2..] {
-            if current != header
-                && current.chars().count() + row.chars().count() > self.max_chunk_size
-            {
-                tracing::warn!(
-                    max_chunk_size = self.max_chunk_size,
-                    "table chunk boundary falls inside a markdown table"
-                );
-                chunks.push(chunk(current));
-                current = header.clone();
+        let header_chars = header.chars().count();
+        let max_header = self
+            .max_chunk_size
+            .saturating_sub(min_table_row_budget(self.max_chunk_size));
+        if header_chars > max_header {
+            let mut chunks: Vec<Chunk> = self.hard_cap(&header).into_iter().map(chunk).collect();
+            for row in &lines[2..] {
+                chunks.extend(self.hard_cap(row).into_iter().map(chunk));
             }
-            current.push_str(row);
+            return chunks;
+        }
+
+        let row_limit = self.max_chunk_size - header_chars;
+        let mut chunks = Vec::new();
+        let mut current = String::new();
+        let mut current_chars = 0usize;
+        for row in &lines[2..] {
+            let row_chars = row.chars().count();
+            if row_chars <= row_limit {
+                if !current.is_empty() && current_chars + row_chars > self.max_chunk_size {
+                    tracing::debug!(
+                        max_chunk_size = self.max_chunk_size,
+                        "table chunk boundary falls inside a markdown table"
+                    );
+                    chunks.push(chunk(std::mem::take(&mut current)));
+                    current_chars = 0;
+                }
+                if current.is_empty() {
+                    current.push_str(&header);
+                    current_chars = header_chars;
+                }
+                current.push_str(row);
+                current_chars += row_chars;
+            } else {
+                if !current.is_empty() {
+                    chunks.push(chunk(std::mem::take(&mut current)));
+                    current_chars = 0;
+                }
+                for piece in split_chars(row, row_limit) {
+                    if piece.trim().is_empty() {
+                        continue;
+                    }
+                    let mut combined = String::with_capacity(header.len() + piece.len());
+                    combined.push_str(&header);
+                    combined.push_str(&piece);
+                    chunks.push(chunk(combined));
+                }
+            }
         }
         if !current.is_empty() {
             chunks.push(chunk(current));
         }
 
         chunks
-            .into_iter()
-            .flat_map(|chunk| self.hard_cap(&chunk.text))
-            .map(chunk)
-            .collect()
     }
 
     fn hard_cap(&self, text: &str) -> Vec<String> {
@@ -170,35 +221,27 @@ impl RecursiveChunker {
             max_chunk_size = self.max_chunk_size,
             "splitting overlong delimiter-less content at character boundaries"
         );
-        let mut chunks = Vec::new();
-        let mut current = String::new();
-        for character in text.chars() {
-            current.push(character);
-            if current.chars().count() == self.max_chunk_size {
-                chunks.push(std::mem::take(&mut current));
-            }
-        }
-        if !current.is_empty() {
-            chunks.push(current);
-        }
-        chunks
+        split_chars(text, self.max_chunk_size)
     }
 }
 
-fn is_table_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with('|') && trimmed.matches('|').count() >= 2
-}
-
-fn is_table_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('|')
-        && trimmed.ends_with('|')
-        && trimmed.trim_matches('|').split('|').all(|cell| {
-            cell.trim()
-                .chars()
-                .all(|character| character == '-' || character == ':')
-        })
+fn split_chars(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for character in text.chars() {
+        current.push(character);
+        count += 1;
+        if count == limit {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn chunk(text: String) -> Chunk {
@@ -379,6 +422,175 @@ mod tests {
         assert_eq!(chunker.schema_id(), "recursive");
         assert!(chunks.len() > 1);
         assert_eq!(chunks.concat_text(), "alpha\nbeta\ngamma");
+    }
+
+    #[test]
+    fn test_korean_excel_table_chunks_carry_single_header_and_full_heading_path() {
+        let header = "| Row | 구분 | 비목 | 세부항목 | 편성액 | 비고 |";
+        let separator = "|---|---|---|---|---|---|";
+        let mut doc =
+            format!("## 세부예산\n\n### 2026년 세부 예산 편성 내역\n\n{header}\n{separator}\n");
+        for row in 1..=250 {
+            doc.push_str(&format!(
+                "| {row} | 인건비 | 연구개발비 | 외부전문가활용비_{row} | {} | 내부검토 |\n",
+                row * 10_000
+            ));
+        }
+
+        let options = crate::config::ChunkerOptions {
+            max_chunk_size: 512,
+            heading_context: true,
+            ..Default::default()
+        };
+        let chunker = RecursiveChunker::from_config(&options);
+        let chunks = chunker
+            .chunk(&doc, "예산내역.xlsx.md")
+            .expect("chunk korean excel table");
+
+        let table_chunks: Vec<&Chunk> = chunks
+            .iter()
+            .filter(|c| c.text.contains("| ") || c.text.contains(separator))
+            .collect();
+        assert!(table_chunks.len() > 5);
+
+        let mut seen = vec![0usize; 251];
+        for chunk in &table_chunks {
+            assert!(chunk.heading_path.contains("세부예산"));
+            assert!(chunk.heading_path.contains("2026년 세부 예산 편성 내역"));
+            assert!(chunk.text.starts_with(&format!("{}\n", chunk.heading_path)));
+            assert!(chunk.text.chars().count() <= 512);
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(lines.iter().filter(|&&l| l == header).count(), 1);
+            assert_eq!(lines.iter().filter(|&&l| l == separator).count(), 1);
+            let data_rows: Vec<&&str> = lines
+                .iter()
+                .filter(|&&l| l.starts_with("| ") && l != header)
+                .collect();
+            assert!(
+                !data_rows.is_empty(),
+                "orphan header chunk: {:?}",
+                chunk.text
+            );
+            for line in data_rows {
+                let marker = "외부전문가활용비_";
+                let pos = line.find(marker).expect("marker");
+                let id: usize = line[pos + marker.len()..]
+                    .split_whitespace()
+                    .next()
+                    .expect("id")
+                    .parse()
+                    .expect("parse");
+                seen[id] += 1;
+            }
+        }
+        for (row, &count) in seen.iter().enumerate().skip(1) {
+            assert_eq!(count, 1, "row {row} appeared {count} times");
+        }
+    }
+
+    #[test]
+    fn test_wide_korean_table_header_and_overlong_row_preserve_header_within_cap() {
+        let cols: Vec<String> = (1..=15).map(|i| format!("예산항목컬럼{i:02}")).collect();
+        let header = format!("| {} |", cols.join(" | "));
+        let separator = format!("|{}|", vec!["---"; cols.len()].join("|"));
+        let header_block = format!("{header}\n{separator}\n");
+        let header_chars = header_block.chars().count();
+        let max_chunk_size = (header_chars * 100) / 60;
+        let long_payload = "가".repeat(max_chunk_size);
+        let doc =
+            format!("{header_block}| 1 | 정상행하나 |\n| 2 | {long_payload} |\n| 3 | 정상행둘 |\n");
+
+        let chunks = RecursiveChunker::new(max_chunk_size)
+            .chunk(&doc, "wide.md")
+            .expect("chunk wide table");
+        assert!(chunks.len() >= 4);
+
+        let mut total_ga = 0usize;
+        for chunk in &chunks {
+            assert!(
+                chunk.text.chars().count() <= max_chunk_size,
+                "{} > {max_chunk_size}",
+                chunk.text.chars().count()
+            );
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(
+                lines.iter().filter(|&&l| l == header).count(),
+                1,
+                "header missing: {:?}",
+                chunk.text
+            );
+            assert_eq!(lines.iter().filter(|&&l| l == separator).count(), 1);
+            assert!(lines.len() >= 3, "orphan header chunk: {:?}", chunk.text);
+            total_ga += chunk.text.matches('가').count();
+        }
+        assert_eq!(total_ga, max_chunk_size);
+        assert!(chunks.iter().any(|c| c.text.contains("정상행하나")));
+        assert!(chunks.iter().any(|c| c.text.contains("정상행둘")));
+    }
+
+    #[test]
+    fn test_is_table_separator_rejects_empty_and_colon_only_cells() {
+        assert!(is_table_separator("|---|---|---|"));
+        assert!(is_table_separator("| --- | --- |"));
+        assert!(is_table_separator("|:---|---:|:---:|"));
+        assert!(is_table_separator("|-|-|"));
+        assert!(!is_table_separator("||"));
+        assert!(!is_table_separator("| | |"));
+        assert!(!is_table_separator("| : | : |"));
+        assert!(!is_table_separator("| :: |"));
+        assert!(!is_table_separator("| -:- |"));
+        assert!(!is_table_separator("||---|"));
+    }
+
+    #[test]
+    fn test_escaped_pipes_and_compact_gfm_table_chunking() {
+        assert!(is_table_line("| A \\| B | C |"));
+        assert!(!is_table_line("| A \\| B"));
+
+        let header = "| 키 | 설명 | 값 |";
+        let separator = "|:---|---:|:---:|";
+        let mut doc = format!("{header}\n{separator}\n");
+        for row in 1..=60 {
+            doc.push_str(&format!("| k{row} | 좌 \\| 우 {row} | v{row} |\n"));
+        }
+
+        let chunks = RecursiveChunker::new(200)
+            .chunk(&doc, "escaped.md")
+            .expect("chunk escaped");
+        assert!(chunks.len() > 3);
+        let mut seen = vec![0usize; 61];
+        for chunk in &chunks {
+            assert!(chunk.text.chars().count() <= 200);
+            let lines: Vec<&str> = chunk.text.lines().collect();
+            assert_eq!(lines.iter().filter(|&&l| l == header).count(), 1);
+            assert_eq!(lines.iter().filter(|&&l| l == separator).count(), 1);
+            for line in lines.iter().filter(|&&l| l.starts_with("| k")) {
+                let id: usize = line
+                    .strip_prefix("| k")
+                    .expect("prefix")
+                    .split_whitespace()
+                    .next()
+                    .expect("id")
+                    .parse()
+                    .expect("parse");
+                seen[id] += 1;
+            }
+        }
+        for (row, &count) in seen.iter().enumerate().skip(1) {
+            assert_eq!(count, 1, "row {row} count={count}");
+        }
+    }
+
+    #[test]
+    fn test_adjacent_tables_without_blank_line_stay_separate() {
+        let doc = "| A | B |\n|---|---|\n| 1 | 2 |\n| C | D |\n|---|---|\n| 3 | 4 |\n";
+        let chunks = RecursiveChunker::new(1000)
+            .chunk(doc, "multi.md")
+            .expect("chunk adjacent tables");
+
+        assert_eq!(chunks.len(), 2, "chunks: {chunks:?}");
+        assert!(chunks[0].text.contains("| A | B |") && !chunks[0].text.contains("| C | D |"));
+        assert!(chunks[1].text.contains("| C | D |") && !chunks[1].text.contains("| A | B |"));
     }
 
     trait ChunkTextExt {
