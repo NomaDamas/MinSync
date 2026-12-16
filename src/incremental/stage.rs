@@ -1246,10 +1246,14 @@ mod tests {
         run.finish().unwrap();
 
         let target = env.out.join("a.md");
-        let before =
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&target).unwrap());
+        let before = std::fs::metadata(&target).unwrap().modified().unwrap();
         std::fs::write(&target, "ALPHA").unwrap();
-        filetime::set_file_mtime(&target, before).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
 
         let (_run, fast) = open(&env, "fp", &[("a", "v1")]);
         assert!(fast.decisions.is_empty(), "fast mode trusts size and mtime");

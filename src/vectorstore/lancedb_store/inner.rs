@@ -5,6 +5,7 @@ use super::filters::{
 use super::index::{
     bm25_fts_index_ready, bm25_fts_segment_count, compact_if_fragmented, compaction_options,
     drop_bm25_fts_index, maintain_bm25_fts_index, maintain_index, maintain_scalar_indexes,
+    DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD,
 };
 use super::schema::{
     add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
@@ -26,7 +27,7 @@ use crate::sparse::inverted::IndexBuilder;
 use crate::sparse::{SparseVector, TopK};
 use crate::types::IndexState;
 use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk};
-use arrow_array::{Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::Schema;
 use futures::TryStreamExt;
 use lancedb::index::scalar::FullTextSearchQuery;
@@ -236,18 +237,28 @@ impl LanceDbInner {
         } else {
             self.record_inserted_sources(&docs)?;
         }
-        let mut docs = dedupe_documents(docs);
-        while !docs.is_empty() {
-            let take = docs.len().min(INSERT_SUB_BATCH);
-            let chunk: Vec<Document> = docs.drain(..take).collect();
-            let batch = docs_to_batch(&chunk, self.dim, bm25_lang)?;
-            drop(chunk);
-            self.table
-                .add(batch)
-                .execute()
-                .await
-                .map_err(to_store_error)?;
-        }
+        let docs = dedupe_documents(docs);
+        let batch_schema = schema(self.dim)?;
+        let dim = self.dim;
+        let bm25_lang_owned = bm25_lang.map(str::to_string);
+        let mut iter = docs.into_iter();
+        let batches = std::iter::from_fn(move || {
+            let chunk: Vec<Document> = iter.by_ref().take(INSERT_SUB_BATCH).collect();
+            if chunk.is_empty() {
+                return None;
+            }
+            Some(
+                docs_to_batch(&chunk, dim, bm25_lang_owned.as_deref())
+                    .map_err(|error| arrow_schema::ArrowError::ExternalError(Box::new(error))),
+            )
+        });
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(batches, batch_schema));
+        self.table
+            .add(reader)
+            .execute()
+            .await
+            .map_err(to_store_error)?;
         Ok(())
     }
 
@@ -934,7 +945,7 @@ impl LanceDbInner {
         Ok(updated)
     }
 
-    async fn maintain_bm25_index(&self, force_merge: bool) -> Result<()> {
+    async fn maintain_bm25_index(&self, min_unindexed: usize, force_merge: bool) -> Result<()> {
         if self.read_only {
             return Ok(());
         }
@@ -960,9 +971,13 @@ impl LanceDbInner {
                 self.detect_single_source_id().await?
             }
         };
-        let built =
-            maintain_bm25_fts_index(&self.table, self.indexing.bm25_index_min_rows, force_merge)
-                .await?;
+        let built = maintain_bm25_fts_index(
+            &self.table,
+            self.indexing.bm25_index_min_rows,
+            min_unindexed,
+            force_merge,
+        )
+        .await?;
         if built {
             let next_meta = Bm25FtsMeta {
                 language: language.to_string(),
@@ -1199,9 +1214,9 @@ impl LanceDbInner {
             self.indexing.compact_target_rows,
         )
         .await?;
-        maintain_scalar_indexes(&self.table).await?;
+        maintain_scalar_indexes(&self.table, 1).await?;
         maintain_index(&self.table, &self.indexing).await?;
-        self.maintain_bm25_index(false).await?;
+        self.maintain_bm25_index(1, false).await?;
         self.prune().await?;
         self.maintain_sparse_index().await
     }
@@ -1214,9 +1229,9 @@ impl LanceDbInner {
             })
             .await
             .map_err(to_store_error)?;
-        maintain_scalar_indexes(&self.table).await?;
+        maintain_scalar_indexes(&self.table, 1).await?;
         maintain_index(&self.table, &self.indexing).await?;
-        self.maintain_bm25_index(true).await?;
+        self.maintain_bm25_index(1, true).await?;
         self.prune().await?;
         self.maintain_sparse_index().await
     }
@@ -1239,8 +1254,9 @@ impl LanceDbInner {
             self.indexing.compact_target_rows,
         )
         .await?;
-        maintain_scalar_indexes(&self.table).await?;
-        self.maintain_bm25_index(false).await?;
+        maintain_scalar_indexes(&self.table, DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD).await?;
+        self.maintain_bm25_index(DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, false)
+            .await?;
         self.prune().await
     }
 

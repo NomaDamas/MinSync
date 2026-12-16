@@ -14,6 +14,8 @@ pub(super) const DEFAULT_COMPACT_TARGET_ROWS: usize = 16_384;
 pub(super) const DEFAULT_BM25_FTS_MEMORY_LIMIT_MB: u64 = 256;
 pub(super) const DEFAULT_BM25_FTS_NUM_WORKERS: usize = 2;
 pub(super) const DEFAULT_BM25_FTS_MAX_SEGMENTS: u32 = 32;
+pub(super) const DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD: usize = 25_000;
+pub(super) const DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD: usize = 16_384;
 
 const SCALAR_INDEX_COLUMNS: &[&str] = &["id", "path"];
 
@@ -112,7 +114,11 @@ fn parse_positive_usize(value: &toml::Value, key: &str) -> Result<usize> {
     Ok(parsed)
 }
 
-pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
+pub(super) async fn maintain_scalar_indexes(table: &Table, min_unindexed: usize) -> Result<()> {
+    let threshold = min_unindexed.max(1);
+    if threshold > 1 && table.count_rows(None).await.map_err(to_store_error)? < threshold {
+        return Ok(());
+    }
     let indices = table.list_indices().await.map_err(to_store_error)?;
     let mut names = Vec::new();
     for column in SCALAR_INDEX_COLUMNS {
@@ -138,7 +144,7 @@ pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
             .map_err(to_store_error)?
             .map(|stats| stats.num_unindexed_rows)
             .unwrap_or(0);
-        if unindexed > 0 {
+        if unindexed >= threshold {
             stale.push(name);
         }
     }
@@ -261,6 +267,7 @@ pub(super) async fn drop_bm25_fts_index(table: &Table) -> Result<()> {
 pub(super) async fn maintain_bm25_fts_index(
     table: &Table,
     min_rows: usize,
+    min_unindexed: usize,
     force_merge: bool,
 ) -> Result<bool> {
     let rows = table.count_rows(None).await.map_err(to_store_error)?;
@@ -291,6 +298,7 @@ pub(super) async fn maintain_bm25_fts_index(
                 .map_err(to_store_error)?;
             let unindexed = stats.as_ref().map(|s| s.num_unindexed_rows).unwrap_or(0);
             let segments = stats.and_then(|s| s.num_indices).unwrap_or(1);
+            let threshold = min_unindexed.max(1);
             if force_merge && (unindexed > 0 || segments > 1) {
                 let mut options = OptimizeOptions::merge(segments as usize);
                 options.index_names = Some(vec![index.name]);
@@ -298,7 +306,7 @@ pub(super) async fn maintain_bm25_fts_index(
                     .optimize(OptimizeAction::Index(options))
                     .await
                     .map_err(to_store_error)?;
-            } else if unindexed > 0 {
+            } else if unindexed >= threshold {
                 let mut options = if segments >= DEFAULT_BM25_FTS_MAX_SEGMENTS {
                     OptimizeOptions::merge(segments as usize)
                 } else {

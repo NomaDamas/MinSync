@@ -433,9 +433,12 @@ impl MinSync {
         let full = full || initial_sync;
 
         let resume_state = Journal::load(&progress_path).into_ledger(&progress_path);
-        if txn_path.exists() {
+        let had_interrupted_txn = txn_path.exists();
+        if had_interrupted_txn {
             Transaction::remove(&txn_path)?;
         }
+        let clean_state = !had_interrupted_txn && resume_state.is_none();
+        let store_initially_empty = !dry_run && store.doc_count() == 0;
 
         let old_manifest = if full {
             Manifest::new(&config.source_id)
@@ -625,6 +628,7 @@ impl MinSync {
 
         let mut pending: Vec<(BatchItem, Option<String>)> = Vec::new();
         for change in &changes {
+            let is_added = matches!(change, FileChange::Added(_));
             let (path, kind, content_hash) = match change {
                 FileChange::Added(path) => {
                     result.files_added += 1;
@@ -654,11 +658,15 @@ impl MinSync {
                 result.files_resumed += 1;
                 continue;
             }
+            let known_absent = is_added
+                && status == Status::Unseen
+                && (store_initially_empty || (has_completed_sync && !full && clean_state));
             pending.push((
                 BatchItem {
                     path: path.clone(),
                     kind,
                     purge_first: status == Status::Superseded,
+                    known_absent,
                 },
                 content_hash,
             ));
@@ -714,6 +722,7 @@ impl MinSync {
                     path: item.path.clone(),
                     kind: item.kind,
                     purge_first: item.purge_first,
+                    known_absent: item.known_absent,
                 })
                 .collect();
             let context = SyncFileContext {
@@ -765,6 +774,7 @@ impl MinSync {
                 .iter()
                 .filter(|(item, _)| {
                     matches!(item.kind, BatchKind::Index)
+                        && !item.known_absent
                         && !failed_paths.contains(item.path.as_str())
                 })
                 .map(|(item, _)| item.path.clone())
@@ -800,7 +810,7 @@ impl MinSync {
             }
         }
 
-        if full {
+        if full && !store_initially_empty {
             result.chunks_deleted +=
                 store.delete_by_filter(&sweep_filter(&sync_token, &result.files_failed))?;
         }
@@ -960,6 +970,7 @@ mod tests {
             path: path.to_string(),
             kind: BatchKind::Index,
             purge_first: false,
+            known_absent: false,
         };
         index_batch(root, &[item], context, result, &mut 0).await
     }
@@ -2178,9 +2189,9 @@ mod tests {
         assert_eq!(
             (small.checks(), small.insert_calls, small.delete_calls),
             (large.checks(), large.insert_calls, large.delete_calls),
-            "one existence check, one insert and the same sweeps for 4 or 20 files"
+            "constant existence checks, one insert and the same sweeps for 4 or 20 files"
         );
-        assert_eq!(large.checks(), 1);
+        assert_eq!(large.checks(), 0);
         assert_eq!(large.insert_calls, 1);
         assert!(large.update_batch_sizes.is_empty());
         assert_eq!(
@@ -2241,7 +2252,7 @@ mod tests {
             .expect("sync");
 
         assert_eq!(store.insert_calls, 5);
-        assert_eq!(store.checks(), 5);
+        assert_eq!(store.checks(), 0);
     }
 
     #[tokio::test]
@@ -2351,6 +2362,7 @@ mod tests {
             path: path.to_string(),
             kind,
             purge_first: false,
+            known_absent: false,
         };
         let group = vec![
             (item("a.txt", BatchKind::Index), Some("h1".to_string())),
@@ -2729,6 +2741,7 @@ mod tests {
             path: path.to_string(),
             kind: BatchKind::Index,
             purge_first: false,
+            known_absent: false,
         });
         let context = SyncFileContext {
             config: &config,
@@ -3763,5 +3776,161 @@ mod tests {
         );
         assert_eq!(dense, stored);
         assert_eq!(sparse, stored);
+    }
+
+    struct CountingStore {
+        inner: InMemoryStore,
+        existing_id_calls: std::sync::atomic::AtomicUsize,
+        delete_filter_calls: usize,
+    }
+
+    impl CountingStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryStore::new(),
+                existing_id_calls: std::sync::atomic::AtomicUsize::new(0),
+                delete_filter_calls: 0,
+            }
+        }
+
+        fn existing_calls(&self) -> usize {
+            self.existing_id_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl VectorStore for CountingStore {
+        fn upsert(&mut self, docs: &[crate::vectorstore::Document]) -> Result<()> {
+            self.inner.upsert(docs)
+        }
+
+        fn insert_new(&mut self, docs: &[crate::vectorstore::Document]) -> Result<()> {
+            self.inner.insert_new(docs)
+        }
+
+        fn update(&mut self, updates: &[crate::vectorstore::DocumentUpdate]) -> Result<()> {
+            self.inner.update(updates)
+        }
+
+        fn fetch(&self, ids: &[String]) -> Result<Vec<crate::vectorstore::Document>> {
+            self.inner.fetch(ids)
+        }
+
+        fn existing_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
+            self.existing_id_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.existing_ids(ids)
+        }
+
+        fn delete_by_filter(&mut self, filter: &Filter) -> Result<usize> {
+            self.delete_filter_calls += 1;
+            self.inner.delete_by_filter(filter)
+        }
+
+        fn query(
+            &self,
+            embedding: &[f32],
+            filter: Option<&Filter>,
+            topk: usize,
+        ) -> Result<Vec<crate::vectorstore::QueryHit>> {
+            self.inner.query(embedding, filter, topk)
+        }
+
+        fn doc_count(&self) -> usize {
+            self.inner.doc_count()
+        }
+
+        fn all_paths(&self) -> Vec<String> {
+            self.inner.all_paths()
+        }
+
+        fn scan_chunks(
+            &self,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<crate::vectorstore::StoredChunk>> {
+            self.inner.scan_chunks(after, limit)
+        }
+
+        fn rows_missing_sparse(
+            &self,
+            model: &str,
+            scope: Option<&Filter>,
+            limit: usize,
+        ) -> Result<Vec<crate::vectorstore::SparseTarget>> {
+            self.inner.rows_missing_sparse(model, scope, limit)
+        }
+
+        fn count_missing_sparse(&self, model: &str) -> Result<usize> {
+            self.inner.count_missing_sparse(model)
+        }
+
+        fn set_sparse(
+            &mut self,
+            model: &str,
+            rows: &[(String, crate::sparse::SparseVector)],
+        ) -> Result<()> {
+            self.inner.set_sparse(model, rows)
+        }
+
+        fn fetch_sparse_by_content_hash(
+            &self,
+            model: &str,
+            content_hashes: &[String],
+        ) -> Result<std::collections::HashMap<String, crate::sparse::SparseVector>> {
+            self.inner
+                .fetch_sparse_by_content_hash(model, content_hashes)
+        }
+
+        fn query_sparse(
+            &self,
+            model: &str,
+            vector: &crate::sparse::SparseVector,
+            filter: Option<&Filter>,
+            topk: usize,
+        ) -> Result<Vec<crate::vectorstore::QueryHit>> {
+            self.inner.query_sparse(model, vector, filter, topk)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_initial_and_incremental_added_sync_skip_redundant_sweeps() {
+        let (dir, sync, chunker, embedder, _store) = fixture();
+        std::fs::write(dir.path().join("a.txt"), "first document body").expect("write a");
+        sync.init(false, "openai:text-embedding-3-small", "recursive")
+            .expect("init");
+        let mut store = CountingStore::new();
+
+        let first = sync
+            .sync(&chunker, &embedder, &mut store, false, false, false)
+            .await
+            .expect("initial sync");
+        assert_eq!(first.files_added, 1);
+        assert_eq!(store.delete_filter_calls, 0);
+        assert_eq!(store.existing_calls(), 0);
+
+        std::fs::write(dir.path().join("b.txt"), "second document body").expect("write b");
+        let added = sync
+            .sync(&chunker, &embedder, &mut store, false, false, false)
+            .await
+            .expect("incremental add sync");
+        assert_eq!(added.files_added, 1);
+        assert_eq!(store.delete_filter_calls, 0);
+        assert_eq!(store.existing_calls(), 0);
+        assert_eq!(store.doc_count(), 2);
+
+        std::fs::write(dir.path().join("a.txt"), "updated first document body").expect("update a");
+        let modified = sync
+            .sync(&chunker, &embedder, &mut store, false, false, false)
+            .await
+            .expect("incremental modify sync");
+        assert_eq!(modified.files_modified, 1);
+        assert!(store.delete_filter_calls >= 1);
+        assert!(store.existing_calls() >= 1);
+        assert_eq!(store.doc_count(), 2);
     }
 }

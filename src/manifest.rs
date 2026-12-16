@@ -744,7 +744,11 @@ mod tests {
             .modified()
             .expect("read original mtime");
         fs::write(&path, "bravo").expect("write replacement");
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(original_mtime))
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open replacement")
+            .set_modified(original_mtime)
             .expect("restore original mtime");
 
         let (manifest, stats) =

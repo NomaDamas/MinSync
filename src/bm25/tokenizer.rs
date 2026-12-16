@@ -1,10 +1,20 @@
 use crate::error::{MinSyncError, Result};
 use jieba_rs::Jieba;
-use lindera::dictionary::load_dictionary;
+use lindera::dictionary::{load_dictionary, Lattice};
 use lindera::mode::{Mode, Penalty};
 use lindera::segmenter::Segmenter;
 use lindera::tokenizer::Tokenizer as LinderaTokenizer;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
+
+const KOREAN_WORD_CACHE_MAX_ENTRIES: usize = 16_384;
+const KOREAN_WORD_CACHE_MAX_BYTES: usize = 64;
+
+thread_local! {
+    static LINDERA_LATTICE: RefCell<Lattice> = RefCell::new(Lattice::default());
+    static KOREAN_WORD_CACHE: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+}
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &["multilingual", "simple", "ko", "ja", "zh", "ar"];
 
@@ -126,50 +136,89 @@ fn lindera_tokenize(
     label: &str,
     korean_content_only: bool,
 ) -> Result<Vec<String>> {
-    let tokens = tokenizer
-        .tokenize(text)
-        .map_err(|error| MinSyncError::Config(format!("tokenize {label} text: {error}")))?;
-    let mut out = Vec::with_capacity(tokens.len());
-    for mut token in tokens {
-        if korean_content_only {
-            let pos = token.get_detail(0).unwrap_or("");
-            if !is_korean_content_pos(pos) {
-                continue;
+    LINDERA_LATTICE.with(|cell| {
+        let mut lattice = cell.borrow_mut();
+        let tokens = tokenizer
+            .tokenize_with_lattice(text, &mut lattice)
+            .map_err(|error| MinSyncError::Config(format!("tokenize {label} text: {error}")))?;
+        let mut out = Vec::with_capacity(tokens.len());
+        for mut token in tokens {
+            if korean_content_only {
+                let pos = token.get_detail(0).unwrap_or("");
+                if !is_korean_content_pos(pos) {
+                    continue;
+                }
+            }
+            let surface = token.surface.trim();
+            if is_meaningful_token(surface) {
+                out.push(surface.to_lowercase());
             }
         }
-        let surface = token.surface.trim();
-        if is_meaningful_token(surface) {
-            out.push(surface.to_lowercase());
+        Ok(out)
+    })
+}
+
+fn korean_segment_tokens(buf: &str, out: &mut Vec<String>) -> Result<()> {
+    if buf.len() <= KOREAN_WORD_CACHE_MAX_BYTES {
+        let cached = KOREAN_WORD_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            if let Some(tokens) = cache.get(buf) {
+                out.extend(tokens.iter().cloned());
+                true
+            } else {
+                false
+            }
+        });
+        if cached {
+            return Ok(());
         }
+        let tokens = lindera_tokenize(ko_tokenizer()?, buf, "Korean", true)?;
+        KOREAN_WORD_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= KOREAN_WORD_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(buf.to_string(), tokens.clone());
+        });
+        out.extend(tokens);
+        return Ok(());
     }
-    Ok(out)
+    out.extend(lindera_tokenize(ko_tokenizer()?, buf, "Korean", true)?);
+    Ok(())
 }
 
 fn korean_tokens(text: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    let mut non_hangul = String::new();
-    let mut hangul = String::new();
+    let mut run_start = 0usize;
+    let mut run_is_hangul: Option<bool> = None;
 
-    for ch in text.chars() {
-        if is_hangul(ch) {
-            if !non_hangul.is_empty() {
-                out.extend(simple_tokens(&non_hangul));
-                non_hangul.clear();
+    for (idx, ch) in text.char_indices() {
+        let hangul = is_hangul(ch);
+        match run_is_hangul {
+            Some(prev) if prev == hangul => {}
+            Some(prev) => {
+                let slice = &text[run_start..idx];
+                if prev {
+                    korean_segment_tokens(slice, &mut out)?;
+                } else {
+                    out.extend(simple_tokens(slice));
+                }
+                run_start = idx;
+                run_is_hangul = Some(hangul);
             }
-            hangul.push(ch);
-        } else {
-            if !hangul.is_empty() {
-                out.extend(lindera_tokenize(ko_tokenizer()?, &hangul, "Korean", true)?);
-                hangul.clear();
+            None => {
+                run_start = idx;
+                run_is_hangul = Some(hangul);
             }
-            non_hangul.push(ch);
         }
     }
-    if !hangul.is_empty() {
-        out.extend(lindera_tokenize(ko_tokenizer()?, &hangul, "Korean", true)?);
-    }
-    if !non_hangul.is_empty() {
-        out.extend(simple_tokens(&non_hangul));
+    if let Some(prev) = run_is_hangul {
+        let slice = &text[run_start..];
+        if prev {
+            korean_segment_tokens(slice, &mut out)?;
+        } else {
+            out.extend(simple_tokens(slice));
+        }
     }
     Ok(out)
 }
@@ -291,8 +340,21 @@ fn classify_char(c: char) -> Script {
 }
 
 fn multilingual_tokens(text: &str) -> Result<Vec<String>> {
+    let mut has_hangul = false;
+    let mut has_kana = false;
+    for ch in text.chars() {
+        if is_hangul(ch) {
+            has_hangul = true;
+        } else if is_kana(ch) {
+            has_kana = true;
+        }
+        if has_hangul && has_kana {
+            break;
+        }
+    }
+
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut run_start = 0usize;
     let mut current_script: Option<Script> = None;
 
     let flush = |script: Script, buf: &str, out: &mut Vec<String>| -> Result<()> {
@@ -301,21 +363,27 @@ fn multilingual_tokens(text: &str) -> Result<Vec<String>> {
         }
         match script {
             Script::Hangul => {
-                out.extend(lindera_tokenize(ko_tokenizer()?, buf, "Korean", true)?);
+                korean_segment_tokens(buf, out)?;
             }
             Script::Kana => {
                 out.extend(lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?);
             }
             Script::Han => {
-                let zh = chinese_tokens(buf);
-                let ja = lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?;
-                if zh == ja {
-                    out.extend(zh);
+                if has_hangul && !has_kana {
+                    korean_segment_tokens(buf, out)?;
+                } else if has_kana && !has_hangul {
+                    out.extend(lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?);
                 } else {
-                    out.extend(zh.iter().cloned());
-                    for token in ja {
-                        if !zh.contains(&token) {
-                            out.push(token);
+                    let zh = chinese_tokens(buf);
+                    let ja = lindera_tokenize(ja_tokenizer()?, buf, "Japanese", false)?;
+                    if zh == ja {
+                        out.extend(zh);
+                    } else {
+                        out.extend(zh.iter().cloned());
+                        for token in ja {
+                            if !zh.contains(&token) {
+                                out.push(token);
+                            }
                         }
                     }
                 }
@@ -330,24 +398,23 @@ fn multilingual_tokens(text: &str) -> Result<Vec<String>> {
         Ok(())
     };
 
-    for ch in text.chars() {
+    for (idx, ch) in text.char_indices() {
         let script = classify_char(ch);
         match current_script {
-            Some(prev) if prev == script => current.push(ch),
+            Some(prev) if prev == script => {}
             Some(prev) => {
-                flush(prev, &current, &mut out)?;
-                current.clear();
-                current.push(ch);
+                flush(prev, &text[run_start..idx], &mut out)?;
+                run_start = idx;
                 current_script = Some(script);
             }
             None => {
-                current.push(ch);
+                run_start = idx;
                 current_script = Some(script);
             }
         }
     }
     if let Some(prev) = current_script {
-        flush(prev, &current, &mut out)?;
+        flush(prev, &text[run_start..], &mut out)?;
     }
 
     Ok(out)
@@ -450,6 +517,31 @@ mod tests {
         assert!(
             query_tokens.iter().any(|t| doc_tokens.contains(t)),
             "query {query_tokens:?} should overlap doc {doc_tokens:?}"
+        );
+    }
+
+    #[test]
+    fn korean_cache_and_lattice_reuse_match_direct_tokenization() {
+        let sample = "환불정책과배송안내입니다 환불정책과배송안내입니다 아버지가방에들어가신다";
+        let first = tokenize(sample, "ko").unwrap();
+        let second = tokenize(sample, "ko").unwrap();
+        let multi = tokenize(sample, "multilingual").unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, multi);
+    }
+
+    #[test]
+    fn multilingual_korean_doc_with_hanja_retains_hanja_tokens() {
+        let doc_tokens = tokenize("대한민국(大韓民國) 全 5권 정책안내", "multilingual").unwrap();
+        assert!(
+            doc_tokens.contains(&"대한민국".to_string()),
+            "{doc_tokens:?}"
+        );
+        assert!(doc_tokens.contains(&"全".to_string()), "{doc_tokens:?}");
+        assert!(doc_tokens.contains(&"정책".to_string()), "{doc_tokens:?}");
+        assert!(
+            doc_tokens.iter().any(|token| token.contains('韓')),
+            "expected Hanja token in {doc_tokens:?}"
         );
     }
 }
