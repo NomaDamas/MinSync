@@ -15,7 +15,9 @@ pub fn normalize_text(text: &str, config: &NormalizeConfig) -> String {
         text
     };
 
-    if !config.normalize_newlines && !config.strip_trailing_whitespace && !config.collapse_whitespace
+    if !config.normalize_newlines
+        && !config.strip_trailing_whitespace
+        && !config.collapse_whitespace
     {
         return body.to_string();
     }

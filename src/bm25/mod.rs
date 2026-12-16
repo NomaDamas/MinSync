@@ -220,11 +220,7 @@ mod tests {
 
     #[test]
     fn bm25_streaming_scorer_matches_batch_scoring_with_duplicate_query_terms() {
-        let query = vec![
-            "alpha".to_string(),
-            "beta".to_string(),
-            "alpha".to_string(),
-        ];
+        let query = vec!["alpha".to_string(), "beta".to_string(), "alpha".to_string()];
         let docs = vec![
             (
                 "d1".to_string(),

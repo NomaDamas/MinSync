@@ -19,8 +19,8 @@ use super::{
     SCORE_COLUMN, SPARSE_INDICES_COLUMN, SPARSE_MODEL_COLUMN, SPARSE_VALUES_COLUMN, TABLE_NAME,
     VECTOR_COLUMN,
 };
-use crate::bm25::Bm25ScanScorer;
 use crate::bm25::tokenizer::tokenize as bm25_tokenize;
+use crate::bm25::Bm25ScanScorer;
 use crate::error::{MinSyncError, Result};
 use crate::sparse::inverted::IndexBuilder;
 use crate::sparse::{SparseVector, TopK};

@@ -97,10 +97,7 @@ impl Hardware {
     }
 
     pub fn is_low_spec(&self) -> bool {
-        self.cores <= 4
-            || self
-                .total_ram_bytes
-                .is_some_and(|bytes| bytes <= 8 * GIB)
+        self.cores <= 4 || self.total_ram_bytes.is_some_and(|bytes| bytes <= 8 * GIB)
     }
 
     pub fn bm25_fts_memory_limit_mb(&self) -> u64 {

@@ -234,7 +234,10 @@ fn bm25_fts_index() -> Index {
             .stem(false)
             .remove_stop_words(false)
             .ascii_folding(false)
-            .memory_limit_mb(hw.bm25_fts_memory_limit_mb().min(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB))
+            .memory_limit_mb(
+                hw.bm25_fts_memory_limit_mb()
+                    .min(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB),
+            )
             .num_workers(hw.bm25_fts_num_workers().min(DEFAULT_BM25_FTS_NUM_WORKERS)),
     )
 }
