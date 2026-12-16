@@ -36,6 +36,7 @@ pub(super) struct BatchItem {
     pub path: String,
     pub kind: BatchKind,
     pub purge_first: bool,
+    pub known_absent: bool,
 }
 
 struct PreparedChunk {
@@ -719,10 +720,14 @@ async fn commit(
 
     let all_ids: Vec<String> = files
         .iter()
-        .filter(|file| !file.item.purge_first)
+        .filter(|file| !file.item.purge_first && !file.item.known_absent)
         .flat_map(|file| file.chunks.iter().map(|prepared| prepared.doc_id.clone()))
         .collect();
-    let existing: HashSet<String> = context.store.existing_ids(&all_ids).map_err(&store_stage)?;
+    let existing: HashSet<String> = if all_ids.is_empty() {
+        HashSet::new()
+    } else {
+        context.store.existing_ids(&all_ids).map_err(&store_stage)?
+    };
 
     let mut reused: Vec<DocumentUpdate> = Vec::new();
     let mut docs_to_embed: Vec<Document> = Vec::new();

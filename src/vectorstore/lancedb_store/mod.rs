@@ -1579,4 +1579,23 @@ mod tests {
         let writer = LanceDbStore::open_or_create(dir.path(), 4).expect("writer migrates");
         assert_eq!(writer.doc_count(), 2);
     }
+
+    #[test]
+    fn test_insert_new_streams_large_batch_into_single_fragment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = LanceDbStore::open_or_create(dir.path(), 4).expect("create store");
+        let docs: Vec<Document> = (0..2_500)
+            .map(|i| {
+                doc(
+                    &format!("bulk-{i}"),
+                    "bulk.txt",
+                    "t1",
+                    vec![1.0, 0.0, 0.0, 0.0],
+                )
+            })
+            .collect();
+        store.insert_new_owned(docs).expect("insert_new_owned");
+        assert_eq!(store.doc_count(), 2_500);
+        assert_eq!(store.fragment_count().expect("fragments"), 1);
+    }
 }
