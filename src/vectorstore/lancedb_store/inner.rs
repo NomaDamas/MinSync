@@ -11,9 +11,10 @@ use super::index::{
 use super::schema::{
     add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
     batch_to_hash_sparse, batch_to_query_hits, batch_to_scored_hits, batch_to_sparse_targets,
-    batch_to_stored_chunks, bm25_tokens_field, bm25_tokens_to_batch, count_sparse_batch,
-    dedupe_documents, docs_to_batch, schema, score_sparse_batch, sparse_fields,
-    sparse_rows_to_batch, string_col, updates_to_batch, validate_schema, validate_vector,
+    batch_to_stored_chunks, bm25_tokens_field, bm25_tokens_to_batch, chunks_to_batch,
+    count_sparse_batch, dedupe_chunks, dedupe_documents, docs_to_batch, schema, score_sparse_batch,
+    sparse_fields, sparse_rows_to_batch, string_col, updates_to_batch, validate_schema,
+    validate_vector,
 };
 use super::sparse_index::{
     self, LoadedSparseIndex, Scope, SegmentEntry, SparseManifest, MANIFEST_VERSION,
@@ -333,6 +334,82 @@ impl LanceDbInner {
         Ok(())
     }
 
+    pub(super) async fn insert_new_chunks(&mut self, chunks: Vec<StoredChunk>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        self.record_sparse_base().await?;
+        let bm25_lang = self.bm25_tokens_language().map(str::to_string);
+        let chunks = dedupe_chunks(chunks);
+        let source_ids: Vec<String> = chunks
+            .iter()
+            .map(|chunk| chunk.doc.source_id.clone())
+            .collect();
+        if bm25_lang.is_none() {
+            self.remove_bm25_meta();
+        } else {
+            let docs_meta: Vec<&str> = source_ids.iter().map(String::as_str).collect();
+            self.record_inserted_source_ids(&docs_meta)?;
+        }
+        let sparse_delta: Vec<(String, Option<(String, SparseVector)>)> = chunks
+            .iter()
+            .map(|chunk| (chunk.doc.id.clone(), chunk.sparse.clone()))
+            .collect();
+        let batch_schema = schema(self.dim)?;
+        let dim = self.dim;
+        let mut iter = chunks.into_iter();
+        let batches = std::iter::from_fn(move || {
+            let slice: Vec<StoredChunk> = iter.by_ref().take(INSERT_SUB_BATCH).collect();
+            if slice.is_empty() {
+                return None;
+            }
+            Some(
+                chunks_to_batch(&slice, dim, bm25_lang.as_deref())
+                    .map_err(|error| arrow_schema::ArrowError::ExternalError(Box::new(error))),
+            )
+        });
+        let reader: Box<dyn RecordBatchReader + Send> =
+            Box::new(RecordBatchIterator::new(batches, batch_schema));
+        self.table
+            .add(reader)
+            .execute()
+            .await
+            .map_err(to_store_error)?;
+
+        for source_id in source_ids {
+            self.pending_sparse.inserted_sources.insert(source_id);
+        }
+        self.pending_sparse.dirty = true;
+        for (id, sparse) in sparse_delta {
+            match sparse {
+                Some((model, vector)) => {
+                    if self
+                        .pending_sparse
+                        .model
+                        .as_deref()
+                        .is_some_and(|prev| prev != model)
+                    {
+                        self.pending_sparse.needs_full_reconcile = true;
+                        continue;
+                    }
+                    self.pending_sparse.model = Some(model);
+                    if vector.is_empty() {
+                        self.pending_sparse.upserted.remove(&id);
+                        self.pending_sparse.deleted.insert(id);
+                    } else {
+                        self.pending_sparse.deleted.remove(&id);
+                        self.pending_sparse.upserted.insert(id, vector);
+                    }
+                }
+                None => {
+                    self.pending_sparse.upserted.remove(&id);
+                    self.pending_sparse.deleted.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn update(&mut self, updates: Vec<DocumentUpdate>) -> Result<()> {
         if updates.is_empty() {
             return Ok(());
@@ -351,16 +428,35 @@ impl LanceDbInner {
 
     async fn merge_by_id(&self, batch: RecordBatch, insert_new: bool) -> Result<MergeResult> {
         let batch_schema = batch.schema();
-        let reader = RecordBatchIterator::new(vec![Ok(batch)], batch_schema);
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch_schema.clone());
         let mut merge = self.table.merge_insert(&["id"]);
         merge.when_matched_update_all(None);
         if insert_new {
             merge.when_not_matched_insert_all();
         }
-        merge
-            .execute(Box::new(reader))
-            .await
-            .map_err(to_store_error)
+        match merge.execute(Box::new(reader)).await {
+            Ok(result) => Ok(result),
+            Err(error) if error.to_string().contains("Missing too many rows in merge") => {
+                self.table
+                    .optimize(OptimizeAction::Compact {
+                        options: compaction_options(self.indexing.compact_target_rows),
+                        remap_options: None,
+                    })
+                    .await
+                    .map_err(to_store_error)?;
+                let retry_reader = RecordBatchIterator::new(vec![Ok(batch)], batch_schema);
+                let mut retry = self.table.merge_insert(&["id"]);
+                retry.when_matched_update_all(None);
+                if insert_new {
+                    retry.when_not_matched_insert_all();
+                }
+                retry
+                    .execute(Box::new(retry_reader))
+                    .await
+                    .map_err(to_store_error)
+            }
+            Err(error) => Err(to_store_error(error)),
+        }
     }
 
     pub(super) async fn fetch(&self, ids: Vec<String>) -> Result<Vec<Document>> {
@@ -948,13 +1044,18 @@ impl LanceDbInner {
     }
 
     fn record_inserted_sources(&self, docs: &[Document]) -> Result<()> {
+        let source_ids: Vec<&str> = docs.iter().map(|doc| doc.source_id.as_str()).collect();
+        self.record_inserted_source_ids(&source_ids)
+    }
+
+    fn record_inserted_source_ids(&self, source_ids: &[&str]) -> Result<()> {
         let Some(mut meta) = self.read_bm25_meta() else {
             return Ok(());
         };
         let Some(expected) = meta.single_source_id.as_deref() else {
             return Ok(());
         };
-        if docs.iter().any(|doc| doc.source_id != expected) {
+        if source_ids.iter().any(|source_id| *source_id != expected) {
             meta.single_source_id = None;
             self.write_bm25_meta(&meta)?;
         }
