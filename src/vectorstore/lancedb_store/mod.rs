@@ -179,6 +179,10 @@ impl VectorStore for LanceDbStore {
         self.request(|resp| Command::InsertNew(docs, resp))
     }
 
+    fn insert_new_chunks(&mut self, chunks: Vec<StoredChunk>) -> Result<()> {
+        self.request(|resp| Command::InsertNewChunks(chunks, resp))
+    }
+
     fn existing_ids(&self, ids: &[String]) -> Result<std::collections::HashSet<String>> {
         self.request(|resp| Command::ExistingIds(ids.to_vec(), resp))
     }

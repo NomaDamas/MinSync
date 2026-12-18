@@ -5,7 +5,7 @@ use super::{
 use crate::bm25::tokenizer::tokenize as bm25_tokenize;
 use crate::error::{MinSyncError, Result};
 use crate::sparse::SparseVector;
-use crate::vectorstore::{Document, DocumentUpdate, QueryHit};
+use crate::vectorstore::{Document, DocumentUpdate, QueryHit, StoredChunk};
 use arrow_array::builder::{Float32Builder, ListBuilder, StringBuilder, UInt32Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt32Type};
@@ -110,6 +110,112 @@ pub(super) fn validate_schema(schema: &SchemaRef, dim: usize) -> Result<()> {
             "LanceDB vector column must be FixedSizeList(Float32, dimension)".into(),
         )),
     }
+}
+
+pub(super) fn chunks_to_batch(
+    chunks: &[StoredChunk],
+    dim: usize,
+    bm25_language: Option<&str>,
+) -> Result<RecordBatch> {
+    for chunk in chunks {
+        validate_vector(
+            &chunk.doc.embedding,
+            dim,
+            &format!("document {} embedding", chunk.doc.id),
+        )?;
+    }
+
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        chunks.iter().map(|chunk| {
+            Some(
+                chunk
+                    .doc
+                    .embedding
+                    .iter()
+                    .copied()
+                    .map(Some)
+                    .collect::<Vec<_>>(),
+            )
+        }),
+        dim as i32,
+    );
+    let strings = |column: fn(&Document) -> &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(
+            chunks.iter().map(|chunk| column(&chunk.doc)),
+        ))
+    };
+
+    let mut models = StringBuilder::new();
+    let mut indices = ListBuilder::new(UInt32Builder::new()).with_field(Arc::new(Field::new(
+        "item",
+        DataType::UInt32,
+        true,
+    )));
+    let mut values = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(Field::new(
+        "item",
+        DataType::Float32,
+        true,
+    )));
+    for chunk in chunks {
+        match &chunk.sparse {
+            Some((model, vector)) => {
+                models.append_value(model);
+                indices.values().append_slice(vector.indices());
+                indices.append(true);
+                values.values().append_slice(vector.values());
+                values.append(true);
+            }
+            None => {
+                models.append_null();
+                indices.append(false);
+                values.append(false);
+            }
+        }
+    }
+
+    let bm25_tokens: ArrayRef = match bm25_language {
+        Some(language) => {
+            let mut builder = StringBuilder::new();
+            for chunk in chunks {
+                let tokens = bm25_tokenize(&chunk.doc.text, language)?;
+                builder.append_value(tokens.join(" "));
+            }
+            Arc::new(builder.finish())
+        }
+        None => new_null_array(&DataType::Utf8, chunks.len()),
+    };
+
+    let columns: Vec<ArrayRef> = vec![
+        strings(|doc| doc.id.as_str()),
+        Arc::new(vectors),
+        strings(|doc| doc.text.as_str()),
+        strings(|doc| doc.source_id.as_str()),
+        strings(|doc| doc.path.as_str()),
+        strings(|doc| doc.chunk_schema_id.as_str()),
+        strings(|doc| doc.chunk_type.as_str()),
+        strings(|doc| doc.heading_path.as_str()),
+        strings(|doc| doc.content_hash.as_str()),
+        strings(|doc| doc.seen_token.as_str()),
+        Arc::new(models.finish()),
+        Arc::new(indices.finish()),
+        Arc::new(values.finish()),
+        bm25_tokens,
+    ];
+    RecordBatch::try_new(schema(dim)?, columns).map_err(to_store_error)
+}
+
+pub(super) fn dedupe_chunks(chunks: Vec<StoredChunk>) -> Vec<StoredChunk> {
+    let mut last_by_id = HashMap::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        last_by_id.insert(chunk.doc.id.clone(), index);
+    }
+    chunks
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, chunk)| {
+            (last_by_id.get(&chunk.doc.id) == Some(&index)).then_some(chunk)
+        })
+        .collect()
 }
 
 pub(super) fn docs_to_batch(

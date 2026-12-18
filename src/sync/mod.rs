@@ -731,6 +731,10 @@ impl MinSync {
                 embedder,
                 store,
                 sync_token: &sync_token,
+                sparse: self.sparse.as_deref(),
+                sparse_phase: self.sparse.as_ref().map(|_| &mut sparse),
+                skip_sparse_failures: skip_failures,
+                progress: self.progress.as_deref(),
             };
             let failed_before = result.files_failed.len();
             index_batch(
@@ -748,13 +752,13 @@ impl MinSync {
             }
 
             if let Some(encoder) = &self.sparse {
-                let written: Vec<String> = group
+                let maybe_unencoded_reused: Vec<String> = group
                     .iter()
-                    .filter(|(item, _)| matches!(item.kind, BatchKind::Index))
+                    .filter(|(item, _)| matches!(item.kind, BatchKind::Index) && !item.known_absent)
                     .map(|(item, _)| item.path.clone())
                     .collect();
-                if !written.is_empty() {
-                    let scope = Filter::In("path".to_string(), written);
+                if !maybe_unencoded_reused.is_empty() {
+                    let scope = Filter::In("path".to_string(), maybe_unencoded_reused);
                     self.sparse_step(
                         &mut sparse,
                         store,
@@ -1487,6 +1491,10 @@ mod tests {
             embedder: &embedder,
             store: &mut store,
             sync_token: "new-token",
+            sparse: None,
+            sparse_phase: None,
+            skip_sparse_failures: false,
+            progress: None,
         };
 
         index_file(dir.path(), "missing.txt", context, &mut result)
@@ -1540,6 +1548,10 @@ mod tests {
             embedder: &embedder,
             store: &mut store,
             sync_token: "token",
+            sparse: None,
+            sparse_phase: None,
+            skip_sparse_failures: false,
+            progress: None,
         };
 
         index_file(dir.path(), "bad.txt", context, &mut result)
@@ -1619,6 +1631,10 @@ mod tests {
             embedder: &embedder,
             store: &mut store,
             sync_token: "token",
+            sparse: None,
+            sparse_phase: None,
+            skip_sparse_failures: false,
+            progress: None,
         };
 
         index_file(dir.path(), "a.txt", context, &mut result)
@@ -1650,6 +1666,10 @@ mod tests {
             embedder: &PoisonEmbedder,
             store: &mut store,
             sync_token: "token",
+            sparse: None,
+            sparse_phase: None,
+            skip_sparse_failures: false,
+            progress: None,
         };
 
         let error = index_file(dir.path(), "bad.txt", context, &mut result)
@@ -2085,6 +2105,10 @@ mod tests {
                 embedder: &embedder,
                 store: &mut store,
                 sync_token: token,
+                sparse: None,
+                sparse_phase: None,
+                skip_sparse_failures: false,
+                progress: None,
             };
             index_file(dir.path(), "a.txt", context, &mut result)
                 .await
@@ -2749,6 +2773,10 @@ mod tests {
             embedder: &embedder,
             store: &mut store,
             sync_token: "t1",
+            sparse: None,
+            sparse_phase: None,
+            skip_sparse_failures: false,
+            progress: None,
         };
 
         index_batch(dir.path(), &items, context, &mut result, &mut 0)

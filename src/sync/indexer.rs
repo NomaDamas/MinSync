@@ -9,12 +9,16 @@ use crate::file_size::{
 use crate::id::{compute_doc_id, doc_ids_for_chunks};
 use crate::media::{self, MediaWindow};
 use crate::normalize::normalize_text;
+use crate::sparse::SparseEncoder;
+use crate::sync::reporter::ProgressReporter;
+use crate::sync::sparse_phase;
 use crate::types::{Chunk, FileFailure, FileStage, SyncResult};
-use crate::vectorstore::{Document, DocumentUpdate, Filter, VectorStore};
-use std::collections::HashSet;
+use crate::vectorstore::{Document, DocumentUpdate, Filter, StoredChunk, VectorStore};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const MEDIA_WINDOWS_PER_CALL: usize = 4;
+const EMBED_COMMIT_SUB_BATCH: usize = sparse_phase::ROWS_PER_BATCH;
 
 pub(crate) const IMAGE_CHUNK_TYPE: &str = "image";
 
@@ -24,6 +28,10 @@ pub(super) struct SyncFileContext<'a> {
     pub embedder: &'a dyn Embedder,
     pub store: &'a mut dyn VectorStore,
     pub sync_token: &'a str,
+    pub sparse: Option<&'a dyn SparseEncoder>,
+    pub sparse_phase: Option<&'a mut sparse_phase::CatchUp>,
+    pub skip_sparse_failures: bool,
+    pub progress: Option<&'a ProgressReporter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -773,65 +781,184 @@ async fn commit(
         }
     }
 
-    if context.embedder.is_sparse_only() {
-        for doc in &mut docs_to_embed {
-            doc.embedding = vec![0.0; crate::config::SPARSE_ONLY_DIMENSION];
-        }
-    } else if !docs_to_embed.is_empty() {
-        let mut seen_hashes: HashSet<&str> = HashSet::new();
-        let mut unique: Vec<usize> = Vec::new();
-        for (index, doc) in docs_to_embed.iter().enumerate() {
-            if seen_hashes.insert(doc.content_hash.as_str()) {
-                unique.push(index);
-            }
-        }
-        let hashes: Vec<String> = unique
-            .iter()
-            .map(|&index| docs_to_embed[index].content_hash.clone())
-            .collect();
-        let mut vectors = context
-            .store
-            .fetch_embeddings_by_content_hash(&hashes)
-            .map_err(&store_stage)?;
+    let mut isolation = isolation;
+    let total_to_embed = docs_to_embed.len();
+    let mut pre_applied = false;
 
-        let mut text_to_embed: Vec<usize> = Vec::new();
-        let mut image_to_embed: Vec<usize> = Vec::new();
-        let mut window_to_embed: Vec<usize> = Vec::new();
-        for index in unique {
-            if vectors.contains_key(&docs_to_embed[index].content_hash) {
-                continue;
-            }
-            if images_to_embed[index].is_some() {
-                image_to_embed.push(index);
-            } else if media_to_embed[index].is_some() {
-                window_to_embed.push(index);
-            } else {
-                text_to_embed.push(index);
-            }
+    let apply_pre_writes = |store: &mut dyn VectorStore,
+                            purge: &mut Vec<String>,
+                            reused: &mut Vec<DocumentUpdate>,
+                            chunks_deleted: &mut usize|
+     -> std::result::Result<(), StageError> {
+        if !purge.is_empty() {
+            let paths = std::mem::take(purge);
+            *chunks_deleted += store
+                .delete_by_filter(&path_filter(source_id, paths))
+                .map_err(&store_stage)?;
         }
-        window_to_embed.sort_unstable();
-        text_to_embed.sort_by_key(|&index| std::cmp::Reverse(docs_to_embed[index].text.len()));
-        let total_newly_embedded =
-            text_to_embed.len() + image_to_embed.len() + window_to_embed.len();
+        if !reused.is_empty() {
+            store.update(reused).map_err(&store_stage)?;
+        }
+        Ok(())
+    };
 
-        let mut isolation = isolation;
-        if !text_to_embed.is_empty() {
-            let texts: Vec<String> = text_to_embed
+    let mut purge = purge;
+    let reused_count = reused.len();
+    let mut docs_iter = docs_to_embed.into_iter();
+    let mut images_iter = images_to_embed.into_iter();
+    let mut media_iter = media_to_embed.into_iter();
+    let mut chunk_idx_iter = chunk_in_file.into_iter();
+
+    while let Some(first_doc) = docs_iter.next() {
+        let mut sub_docs = Vec::with_capacity(EMBED_COMMIT_SUB_BATCH);
+        let mut sub_images = Vec::with_capacity(EMBED_COMMIT_SUB_BATCH);
+        let mut sub_media = Vec::with_capacity(EMBED_COMMIT_SUB_BATCH);
+        let mut sub_chunk_in_file = Vec::with_capacity(EMBED_COMMIT_SUB_BATCH);
+        sub_docs.push(first_doc);
+        sub_images.push(images_iter.next().unwrap_or(None));
+        sub_media.push(media_iter.next().unwrap_or(None));
+        sub_chunk_in_file.push(chunk_idx_iter.next().unwrap_or(0));
+        for _ in 1..EMBED_COMMIT_SUB_BATCH {
+            let Some(doc) = docs_iter.next() else {
+                break;
+            };
+            sub_docs.push(doc);
+            sub_images.push(images_iter.next().unwrap_or(None));
+            sub_media.push(media_iter.next().unwrap_or(None));
+            sub_chunk_in_file.push(chunk_idx_iter.next().unwrap_or(0));
+        }
+
+        if context.embedder.is_sparse_only() {
+            for doc in &mut sub_docs {
+                doc.embedding = vec![0.0; crate::config::SPARSE_ONLY_DIMENSION];
+            }
+        } else {
+            let mut seen_hashes: HashSet<&str> = HashSet::new();
+            let mut unique: Vec<usize> = Vec::new();
+            for (index, doc) in sub_docs.iter().enumerate() {
+                if seen_hashes.insert(doc.content_hash.as_str()) {
+                    unique.push(index);
+                }
+            }
+            let hashes: Vec<String> = unique
                 .iter()
-                .map(|&index| docs_to_embed[index].text.clone())
+                .map(|&index| sub_docs[index].content_hash.clone())
                 .collect();
-            let located: Vec<(&Document, usize)> = text_to_embed
-                .iter()
-                .map(|&index| (&docs_to_embed[index], chunk_in_file[index]))
-                .collect();
-            let mut embeddings = match isolation.as_deref_mut() {
-                Some(isolation) => {
-                    let attempts = if context.embedder.is_deterministic() {
-                        1
-                    } else {
-                        context.config.embedder.max_retries.max(1)
-                    };
-                    embed_isolating(context.embedder, &texts, attempts, isolation, &located)
+            let mut vectors = context
+                .store
+                .fetch_embeddings_by_content_hash(&hashes)
+                .map_err(&store_stage)?;
+
+            let mut text_to_embed: Vec<usize> = Vec::new();
+            let mut image_to_embed: Vec<usize> = Vec::new();
+            let mut window_to_embed: Vec<usize> = Vec::new();
+            for index in unique {
+                if vectors.contains_key(&sub_docs[index].content_hash) {
+                    continue;
+                }
+                if sub_images[index].is_some() {
+                    image_to_embed.push(index);
+                } else if sub_media[index].is_some() {
+                    window_to_embed.push(index);
+                } else {
+                    text_to_embed.push(index);
+                }
+            }
+            window_to_embed.sort_unstable();
+            text_to_embed.sort_by_key(|&index| std::cmp::Reverse(sub_docs[index].text.len()));
+            let total_newly_embedded =
+                text_to_embed.len() + image_to_embed.len() + window_to_embed.len();
+
+            if !text_to_embed.is_empty() {
+                let texts: Vec<String> = text_to_embed
+                    .iter()
+                    .map(|&index| sub_docs[index].text.clone())
+                    .collect();
+                let located: Vec<(&Document, usize)> = text_to_embed
+                    .iter()
+                    .map(|&index| (&sub_docs[index], sub_chunk_in_file[index]))
+                    .collect();
+                let mut embeddings = match isolation.as_deref_mut() {
+                    Some(isolation) => {
+                        let attempts = if context.embedder.is_deterministic() {
+                            1
+                        } else {
+                            context.config.embedder.max_retries.max(1)
+                        };
+                        embed_isolating(context.embedder, &texts, attempts, isolation, &located)
+                            .await
+                            .map_err(|failure| match failure {
+                                IsolatedFailure::Abort(error) => StageError {
+                                    stage: FileStage::Embed,
+                                    error,
+                                    counted: true,
+                                    abort: true,
+                                },
+                                IsolatedFailure::Chunk(error) => StageError {
+                                    stage: FileStage::Embed,
+                                    error,
+                                    counted: true,
+                                    abort: false,
+                                },
+                            })?
+                    }
+                    None => context.embedder.embed(&texts).await.map_err(&embed_stage)?,
+                };
+                if embeddings.len() != texts.len() {
+                    return Err(embed_stage(MinSyncError::Embedding(format!(
+                        "expected {} embeddings, got {}",
+                        texts.len(),
+                        embeddings.len()
+                    ))));
+                }
+                repair_non_finite_embeddings(
+                    context.embedder,
+                    &texts,
+                    &mut embeddings,
+                    context.config.embedder.max_retries,
+                    &located,
+                )
+                .await
+                .map_err(&embed_stage)?;
+
+                result.embedding_api_calls += 1;
+                result.embedded_texts += texts.len();
+                result.estimated_tokens += texts
+                    .iter()
+                    .map(|text| estimate_tokens(text))
+                    .sum::<usize>();
+                for (&index, embedding) in text_to_embed.iter().zip(embeddings) {
+                    vectors.insert(sub_docs[index].content_hash.clone(), embedding);
+                }
+            }
+
+            if !image_to_embed.is_empty() {
+                let images: Vec<ImageInput> = image_to_embed
+                    .iter()
+                    .map(|&index| {
+                        sub_images[index]
+                            .clone()
+                            .expect("image_to_embed only holds image chunks")
+                    })
+                    .collect();
+                let located: Vec<(&Document, usize)> = image_to_embed
+                    .iter()
+                    .map(|&index| (&sub_docs[index], sub_chunk_in_file[index]))
+                    .collect();
+                let mut embeddings = match isolation.as_deref_mut() {
+                    Some(isolation) => {
+                        let attempts = if context.embedder.is_deterministic() {
+                            1
+                        } else {
+                            context.config.embedder.max_retries.max(1)
+                        };
+                        embed_images_isolating(
+                            context.embedder,
+                            &images,
+                            attempts,
+                            isolation,
+                            &located,
+                        )
                         .await
                         .map_err(|failure| match failure {
                             IsolatedFailure::Abort(error) => StageError {
@@ -847,203 +974,186 @@ async fn commit(
                                 abort: false,
                             },
                         })?
+                    }
+                    None => context
+                        .embedder
+                        .embed_images(&images)
+                        .await
+                        .map_err(&embed_stage)?,
+                };
+                if embeddings.len() != images.len() {
+                    return Err(embed_stage(MinSyncError::Embedding(format!(
+                        "expected {} image embeddings, got {}",
+                        images.len(),
+                        embeddings.len()
+                    ))));
                 }
-                None => context.embedder.embed(&texts).await.map_err(&embed_stage)?,
-            };
-            if embeddings.len() != texts.len() {
-                return Err(embed_stage(MinSyncError::Embedding(format!(
-                    "expected {} embeddings, got {}",
-                    texts.len(),
-                    embeddings.len()
-                ))));
+                for (slot, embedding) in embeddings.iter_mut().enumerate() {
+                    if !is_finite_embedding(embedding) {
+                        let (doc, chunk) = located[slot];
+                        return Err(embed_stage(MinSyncError::Embedding(format!(
+                            "image embedding for {} (chunk {}, document {}) contains non-finite values",
+                            doc.path, chunk, doc.id
+                        ))));
+                    }
+                }
+                result.embedding_api_calls += 1;
+                result.embedded_texts += images.len();
+                for (&index, embedding) in image_to_embed.iter().zip(embeddings) {
+                    vectors.insert(sub_docs[index].content_hash.clone(), embedding);
+                }
             }
-            repair_non_finite_embeddings(
-                context.embedder,
-                &texts,
-                &mut embeddings,
-                context.config.embedder.max_retries,
-                &located,
-            )
-            .await
-            .map_err(&embed_stage)?;
 
-            result.embedding_api_calls += 1;
-            result.embedded_texts += texts.len();
-            result.estimated_tokens += texts
-                .iter()
-                .map(|text| estimate_tokens(text))
-                .sum::<usize>();
-            for (&index, embedding) in text_to_embed.iter().zip(embeddings) {
-                vectors.insert(docs_to_embed[index].content_hash.clone(), embedding);
+            for group in window_to_embed.chunks(MEDIA_WINDOWS_PER_CALL) {
+                let mut inputs: Vec<MediaInput> = Vec::with_capacity(group.len());
+                for &index in group {
+                    let (path, window) = sub_media[index]
+                        .clone()
+                        .expect("window_to_embed only holds media windows");
+                    let cut =
+                        tokio::task::spawn_blocking(move || media::cut_window(&path, &window))
+                            .await
+                            .map_err(|error| {
+                                embed_stage(MinSyncError::Embedding(format!(
+                                    "media cut task failed: {error}"
+                                )))
+                            })?
+                            .map_err(|error| with_chunk(error, sub_chunk_in_file[index]))
+                            .map_err(&embed_stage)?;
+                    inputs.push(cut);
+                }
+                let located: Vec<(&Document, usize)> = group
+                    .iter()
+                    .map(|&index| (&sub_docs[index], sub_chunk_in_file[index]))
+                    .collect();
+                let mut embeddings = match isolation.as_deref_mut() {
+                    Some(isolation) => {
+                        let attempts = if context.embedder.is_deterministic() {
+                            1
+                        } else {
+                            context.config.embedder.max_retries.max(1)
+                        };
+                        embed_media_isolating(
+                            context.embedder,
+                            &inputs,
+                            attempts,
+                            isolation,
+                            &located,
+                        )
+                        .await
+                        .map_err(|failure| match failure {
+                            IsolatedFailure::Abort(error) => StageError {
+                                stage: FileStage::Embed,
+                                error,
+                                counted: true,
+                                abort: true,
+                            },
+                            IsolatedFailure::Chunk(error) => StageError {
+                                stage: FileStage::Embed,
+                                error,
+                                counted: true,
+                                abort: false,
+                            },
+                        })?
+                    }
+                    None => context
+                        .embedder
+                        .embed_media(&inputs)
+                        .await
+                        .map_err(&embed_stage)?,
+                };
+                if embeddings.len() != inputs.len() {
+                    return Err(embed_stage(MinSyncError::Embedding(format!(
+                        "expected {} media embeddings, got {}",
+                        inputs.len(),
+                        embeddings.len()
+                    ))));
+                }
+                for (slot, embedding) in embeddings.iter_mut().enumerate() {
+                    if !is_finite_embedding(embedding) {
+                        let (doc, chunk) = located[slot];
+                        return Err(embed_stage(MinSyncError::Embedding(format!(
+                            "media embedding for {} (chunk {}, document {}) contains non-finite values",
+                            doc.path, chunk, doc.id
+                        ))));
+                    }
+                }
+                result.embedding_api_calls += 1;
+                result.embedded_texts += inputs.len();
+                for (&index, embedding) in group.iter().zip(embeddings) {
+                    vectors.insert(sub_docs[index].content_hash.clone(), embedding);
+                }
+            }
+
+            result.embeddings_reused += sub_docs.len() - total_newly_embedded;
+            for (index, doc) in sub_docs.iter_mut().enumerate() {
+                doc.embedding = vectors.get(&doc.content_hash).cloned().ok_or_else(|| {
+                    embed_stage(MinSyncError::Embedding(format!(
+                        "missing embedding for {} (chunk {})",
+                        doc.path, sub_chunk_in_file[index]
+                    )))
+                })?;
             }
         }
 
-        if !image_to_embed.is_empty() {
-            let images: Vec<ImageInput> = image_to_embed
-                .iter()
-                .map(|&index| {
-                    images_to_embed[index]
-                        .clone()
-                        .expect("image_to_embed only holds image chunks")
+        let mut sparse_vectors: HashMap<String, crate::sparse::SparseVector> = HashMap::new();
+        let mut sparse_model: Option<String> = None;
+        if let (Some(encoder), Some(phase)) = (context.sparse, context.sparse_phase.as_deref_mut())
+        {
+            let skip_sparse = context.skip_sparse_failures;
+            let progress = context.progress;
+            sparse_vectors = phase
+                .encode_inline(context.store, encoder, &sub_docs, |failure| {
+                    if !skip_sparse {
+                        return Err(MinSyncError::Embedding(format!(
+                            "{}: {}",
+                            failure.path, failure.error
+                        )));
+                    }
+                    if let Some(progress) = progress {
+                        progress.file_failed(failure);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|error| StageError {
+                    stage: FileStage::Sparse,
+                    error,
+                    counted: true,
+                    abort: true,
+                })?;
+            sparse_model = Some(encoder.id().to_string());
+        }
+
+        if !pre_applied {
+            apply_pre_writes(context.store, &mut purge, &mut reused, &mut chunks_deleted)?;
+            pre_applied = true;
+        }
+
+        if let Some(model) = sparse_model {
+            let chunks: Vec<StoredChunk> = sub_docs
+                .into_iter()
+                .map(|doc| {
+                    let sparse = sparse_vectors
+                        .remove(&doc.id)
+                        .map(|vector| (model.clone(), vector));
+                    StoredChunk { doc, sparse }
                 })
                 .collect();
-            let located: Vec<(&Document, usize)> = image_to_embed
-                .iter()
-                .map(|&index| (&docs_to_embed[index], chunk_in_file[index]))
-                .collect();
-            let mut embeddings = match isolation.as_deref_mut() {
-                Some(isolation) => {
-                    let attempts = if context.embedder.is_deterministic() {
-                        1
-                    } else {
-                        context.config.embedder.max_retries.max(1)
-                    };
-                    embed_images_isolating(context.embedder, &images, attempts, isolation, &located)
-                        .await
-                        .map_err(|failure| match failure {
-                            IsolatedFailure::Abort(error) => StageError {
-                                stage: FileStage::Embed,
-                                error,
-                                counted: true,
-                                abort: true,
-                            },
-                            IsolatedFailure::Chunk(error) => StageError {
-                                stage: FileStage::Embed,
-                                error,
-                                counted: true,
-                                abort: false,
-                            },
-                        })?
-                }
-                None => context
-                    .embedder
-                    .embed_images(&images)
-                    .await
-                    .map_err(&embed_stage)?,
-            };
-            if embeddings.len() != images.len() {
-                return Err(embed_stage(MinSyncError::Embedding(format!(
-                    "expected {} image embeddings, got {}",
-                    images.len(),
-                    embeddings.len()
-                ))));
-            }
-            for (slot, embedding) in embeddings.iter_mut().enumerate() {
-                if !is_finite_embedding(embedding) {
-                    let (doc, chunk) = located[slot];
-                    return Err(embed_stage(MinSyncError::Embedding(format!(
-                        "image embedding for {} (chunk {}, document {}) contains non-finite values",
-                        doc.path, chunk, doc.id
-                    ))));
-                }
-            }
-            result.embedding_api_calls += 1;
-            result.embedded_texts += images.len();
-            for (&index, embedding) in image_to_embed.iter().zip(embeddings) {
-                vectors.insert(docs_to_embed[index].content_hash.clone(), embedding);
-            }
-        }
-
-        for group in window_to_embed.chunks(MEDIA_WINDOWS_PER_CALL) {
-            let mut inputs: Vec<MediaInput> = Vec::with_capacity(group.len());
-            for &index in group {
-                let (path, window) = media_to_embed[index]
-                    .clone()
-                    .expect("window_to_embed only holds media windows");
-                let cut = tokio::task::spawn_blocking(move || media::cut_window(&path, &window))
-                    .await
-                    .map_err(|error| {
-                        embed_stage(MinSyncError::Embedding(format!(
-                            "media cut task failed: {error}"
-                        )))
-                    })?
-                    .map_err(|error| with_chunk(error, chunk_in_file[index]))
-                    .map_err(&embed_stage)?;
-                inputs.push(cut);
-            }
-            let located: Vec<(&Document, usize)> = group
-                .iter()
-                .map(|&index| (&docs_to_embed[index], chunk_in_file[index]))
-                .collect();
-            let mut embeddings = match isolation.as_deref_mut() {
-                Some(isolation) => {
-                    let attempts = if context.embedder.is_deterministic() {
-                        1
-                    } else {
-                        context.config.embedder.max_retries.max(1)
-                    };
-                    embed_media_isolating(context.embedder, &inputs, attempts, isolation, &located)
-                        .await
-                        .map_err(|failure| match failure {
-                            IsolatedFailure::Abort(error) => StageError {
-                                stage: FileStage::Embed,
-                                error,
-                                counted: true,
-                                abort: true,
-                            },
-                            IsolatedFailure::Chunk(error) => StageError {
-                                stage: FileStage::Embed,
-                                error,
-                                counted: true,
-                                abort: false,
-                            },
-                        })?
-                }
-                None => context
-                    .embedder
-                    .embed_media(&inputs)
-                    .await
-                    .map_err(&embed_stage)?,
-            };
-            if embeddings.len() != inputs.len() {
-                return Err(embed_stage(MinSyncError::Embedding(format!(
-                    "expected {} media embeddings, got {}",
-                    inputs.len(),
-                    embeddings.len()
-                ))));
-            }
-            for (slot, embedding) in embeddings.iter_mut().enumerate() {
-                if !is_finite_embedding(embedding) {
-                    let (doc, chunk) = located[slot];
-                    return Err(embed_stage(MinSyncError::Embedding(format!(
-                        "media embedding for {} (chunk {}, document {}) contains non-finite values",
-                        doc.path, chunk, doc.id
-                    ))));
-                }
-            }
-            result.embedding_api_calls += 1;
-            result.embedded_texts += inputs.len();
-            for (&index, embedding) in group.iter().zip(embeddings) {
-                vectors.insert(docs_to_embed[index].content_hash.clone(), embedding);
-            }
-        }
-
-        result.embeddings_reused += docs_to_embed.len() - total_newly_embedded;
-        for (index, doc) in docs_to_embed.iter_mut().enumerate() {
-            doc.embedding = vectors.get(&doc.content_hash).cloned().ok_or_else(|| {
-                embed_stage(MinSyncError::Embedding(format!(
-                    "missing embedding for {} (chunk {})",
-                    doc.path, chunk_in_file[index]
-                )))
-            })?;
+            context
+                .store
+                .insert_new_chunks(chunks)
+                .map_err(&store_stage)?;
+        } else {
+            context
+                .store
+                .insert_new_owned(sub_docs)
+                .map_err(&store_stage)?;
         }
     }
 
-    if !purge.is_empty() {
-        chunks_deleted += context
-            .store
-            .delete_by_filter(&path_filter(source_id, purge))
-            .map_err(&store_stage)?;
-    }
-    if !reused.is_empty() {
-        context.store.update(&reused).map_err(&store_stage)?;
-    }
-    let added_count = docs_to_embed.len();
-    if !docs_to_embed.is_empty() {
-        context
-            .store
-            .insert_new_owned(docs_to_embed)
-            .map_err(&store_stage)?;
+    if !pre_applied {
+        apply_pre_writes(context.store, &mut purge, &mut reused, &mut chunks_deleted)?;
     }
 
     if !delete_paths.is_empty() {
@@ -1053,8 +1163,8 @@ async fn commit(
             .map_err(&store_stage)?;
     }
 
-    result.chunks_updated += reused.len();
-    result.chunks_added += added_count;
+    result.chunks_updated += reused_count;
+    result.chunks_added += total_to_embed;
     result.chunks_deleted += chunks_deleted;
     result.chunks_truncated += truncated_total;
     Ok(())

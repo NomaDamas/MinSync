@@ -37,6 +37,22 @@ impl VectorStore for InMemoryStore {
         Ok(())
     }
 
+    fn insert_new_chunks(&mut self, chunks: Vec<StoredChunk>) -> Result<()> {
+        for chunk in chunks {
+            let id = chunk.doc.id.clone();
+            self.docs.insert(id.clone(), chunk.doc);
+            match chunk.sparse {
+                Some(sparse) => {
+                    self.sparse.insert(id, sparse);
+                }
+                None => {
+                    self.sparse.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn update(&mut self, updates: &[DocumentUpdate]) -> Result<()> {
         for update in updates {
             if let Some(doc) = self.docs.get_mut(&update.id) {

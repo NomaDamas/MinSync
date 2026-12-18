@@ -18,6 +18,7 @@ pub(super) enum Command {
     ScanChunks(Option<String>, usize, Resp<Vec<StoredChunk>>),
     ExistingIds(Vec<String>, Resp<std::collections::HashSet<String>>),
     InsertNew(Vec<Document>, Resp<()>),
+    InsertNewChunks(Vec<StoredChunk>, Resp<()>),
     Delete(Filter, Resp<usize>),
     Query {
         vector: Vec<f32>,
@@ -121,6 +122,9 @@ pub(super) fn run_worker(
             }
             Command::InsertNew(docs, resp) => {
                 send_response(resp, rt.block_on(inner.insert_new(docs)))
+            }
+            Command::InsertNewChunks(chunks, resp) => {
+                send_response(resp, rt.block_on(inner.insert_new_chunks(chunks)))
             }
             Command::Delete(filter, resp) => {
                 send_response(resp, rt.block_on(inner.delete_by_filter(filter)));

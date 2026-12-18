@@ -70,6 +70,28 @@ pub trait VectorStore: Send + Sync {
     fn insert_new_owned(&mut self, docs: Vec<Document>) -> Result<()> {
         self.insert_new(&docs)
     }
+    fn insert_new_chunks(&mut self, chunks: Vec<StoredChunk>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::with_capacity(chunks.len());
+        let mut by_model: std::collections::BTreeMap<String, Vec<(String, SparseVector)>> =
+            std::collections::BTreeMap::new();
+        for chunk in chunks {
+            if let Some((model, vector)) = chunk.sparse {
+                by_model
+                    .entry(model)
+                    .or_default()
+                    .push((chunk.doc.id.clone(), vector));
+            }
+            docs.push(chunk.doc);
+        }
+        self.insert_new_owned(docs)?;
+        for (model, rows) in by_model {
+            self.set_sparse(&model, &rows)?;
+        }
+        Ok(())
+    }
     fn update(&mut self, updates: &[DocumentUpdate]) -> Result<()>;
     fn fetch(&self, ids: &[String]) -> Result<Vec<Document>>;
     fn fetch_embeddings_by_content_hash(

@@ -1,10 +1,12 @@
 use crate::error::{MinSyncError, Result};
 use crate::sparse::{SparseEncoder, SparseVector};
 use crate::types::{FileFailure, FileStage};
-use crate::vectorstore::{Filter, SparseTarget, VectorStore};
+use crate::vectorstore::{Document, Filter, SparseTarget, VectorStore};
 use std::collections::{HashMap, HashSet};
 
 pub(super) const ROWS_PER_BATCH: usize = 512;
+
+const CATCHUP_COMMIT_ROWS: usize = 4096;
 
 const CHECKPOINT_EVERY_BATCHES: usize = 16;
 
@@ -37,34 +39,95 @@ impl CatchUp {
     ) -> Result<()> {
         let model = encoder.id().to_string();
         let rows_per_batch = rows_per_batch.max(1);
+        let commit_rows = if rows_per_batch >= ROWS_PER_BATCH {
+            CATCHUP_COMMIT_ROWS.max(rows_per_batch)
+        } else {
+            rows_per_batch
+        };
         loop {
-            let wanted = rows_per_batch + self.failed_ids.len();
+            let wanted = commit_rows + self.failed_ids.len();
             let rows: Vec<SparseTarget> = store
                 .rows_missing_sparse(&model, scope, wanted)?
                 .into_iter()
                 .filter(|row| !self.failed_ids.contains(&row.id))
-                .take(rows_per_batch)
+                .take(commit_rows)
                 .collect();
             if rows.is_empty() {
                 return Ok(());
             }
-            self.encode_rows(store, encoder, &model, &rows, &mut on_failure)
-                .await?;
+            let mut commit: Vec<(String, SparseVector)> = Vec::with_capacity(rows.len());
+            for slice in rows.chunks(rows_per_batch) {
+                let encoded = self
+                    .encode_targets(store, encoder, &model, slice, &mut on_failure)
+                    .await?;
+                for row in slice {
+                    if let Some(vector) = encoded.get(&row.id) {
+                        commit.push((row.id.clone(), vector.clone()));
+                    }
+                }
+            }
+            if !commit.is_empty() {
+                store.set_sparse(&model, &commit)?;
+            }
+            self.batches += 1;
+            if self.batches.is_multiple_of(CHECKPOINT_EVERY_BATCHES) {
+                store.checkpoint()?;
+            }
+            tracing::info!(
+                encoded = self.outcome.encoded,
+                reused = self.outcome.reused,
+                failed = self.failed_ids.len(),
+                "sparse encoding progress"
+            );
         }
+    }
+
+    pub(super) async fn encode_inline(
+        &mut self,
+        store: &dyn VectorStore,
+        encoder: &dyn SparseEncoder,
+        docs: &[Document],
+        mut on_failure: impl FnMut(&FileFailure) -> Result<()>,
+    ) -> Result<HashMap<String, SparseVector>> {
+        if docs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let model = encoder.id().to_string();
+        let mut all = HashMap::with_capacity(docs.len());
+        for slice in docs.chunks(ROWS_PER_BATCH) {
+            let targets: Vec<SparseTarget> = slice
+                .iter()
+                .filter(|doc| !self.failed_ids.contains(&doc.id))
+                .map(|doc| SparseTarget {
+                    id: doc.id.clone(),
+                    path: doc.path.clone(),
+                    content_hash: doc.content_hash.clone(),
+                    text: doc.text.clone(),
+                })
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let encoded = self
+                .encode_targets(store, encoder, &model, &targets, &mut on_failure)
+                .await?;
+            all.extend(encoded);
+        }
+        Ok(all)
     }
 
     pub(super) fn outcome(self) -> Outcome {
         self.outcome
     }
 
-    async fn encode_rows(
+    async fn encode_targets(
         &mut self,
-        store: &mut dyn VectorStore,
+        store: &dyn VectorStore,
         encoder: &dyn SparseEncoder,
         model: &str,
         rows: &[SparseTarget],
         on_failure: &mut impl FnMut(&FileFailure) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<HashMap<String, SparseVector>> {
         let outcome = &mut self.outcome;
         let failed_ids = &mut self.failed_ids;
         let failed_paths = &mut self.failed_paths;
@@ -103,12 +166,12 @@ impl CatchUp {
             }
         }
 
-        let mut commit: Vec<(String, SparseVector)> = Vec::with_capacity(rows.len());
+        let mut result_map: HashMap<String, SparseVector> = HashMap::with_capacity(rows.len());
         let mut from_encoder: HashSet<&str> = HashSet::new();
         for row in rows {
             match vectors.get(&row.content_hash) {
                 Some(Ok(vector)) => {
-                    commit.push((row.id.clone(), vector.clone()));
+                    result_map.insert(row.id.clone(), vector.clone());
                     let was_encoded = to_encode
                         .iter()
                         .any(|target| target.content_hash == row.content_hash);
@@ -138,21 +201,7 @@ impl CatchUp {
                 }
             }
         }
-        if !commit.is_empty() {
-            store.set_sparse(model, &commit)?;
-        }
-
-        self.batches += 1;
-        if self.batches.is_multiple_of(CHECKPOINT_EVERY_BATCHES) {
-            store.checkpoint()?;
-        }
-        tracing::info!(
-            encoded = self.outcome.encoded,
-            reused = self.outcome.reused,
-            failed = self.failed_ids.len(),
-            "sparse encoding progress"
-        );
-        Ok(())
+        Ok(result_map)
     }
 }
 
