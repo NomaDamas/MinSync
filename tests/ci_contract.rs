@@ -235,3 +235,34 @@ fn release_workflow_smokes_windows_cli_contract() {
         );
     }
 }
+
+#[test]
+fn release_profile_strips_binaries() {
+    let manifest = read_file("Cargo.toml");
+
+    assert!(
+        manifest.contains("[profile.release]\nstrip = true"),
+        "expected Cargo.toml release profile to enable strip = true"
+    );
+}
+
+#[test]
+fn release_workflow_builds_linux_x86_64_and_aarch64_on_jammy_glibc_baseline() {
+    let workflow = read_file(".github/workflows/release.yml");
+
+    for needle in [
+        "build-linux:",
+        "image: buildpack-deps:jammy",
+        "target: x86_64-unknown-linux-gnu",
+        "target: aarch64-unknown-linux-gnu",
+        "os: ubuntu-24.04",
+        "os: ubuntu-24.04-arm",
+        "dpkg --compare-versions \"$MAX_GLIBC\" le \"2.35\"",
+        "needs: [build, build-linux]",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "expected Linux release workflow to contain {needle:?}"
+        );
+    }
+}

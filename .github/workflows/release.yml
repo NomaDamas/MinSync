@@ -12,6 +12,80 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build-linux:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    container:
+      image: buildpack-deps:jammy
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 --profile minimal --target ${{ matrix.target }}
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-jammy-${{ matrix.target }}
+
+      - run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify Linux GLIBC baseline and CLI smoke test
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/minsync"
+          GLIBC_VERSIONS=$(readelf -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu)
+          echo "Required GLIBC versions:"
+          echo "$GLIBC_VERSIONS"
+          MAX_GLIBC=$(echo "$GLIBC_VERSIONS" | tail -n 1 | sed 's/^GLIBC_//')
+          echo "Max GLIBC required: $MAX_GLIBC"
+          if ! dpkg --compare-versions "$MAX_GLIBC" le "2.35"; then
+            echo "ERROR: binary requires GLIBC_$MAX_GLIBC (> 2.35)" >&2
+            exit 1
+          fi
+          if readelf -S "$BIN" | grep -q '\.debug_info'; then
+            echo "ERROR: release binary still contains .debug_info" >&2
+            exit 1
+          fi
+          "$BIN" --version
+          "$BIN" --help | grep -q "Usage:"
+          "$BIN" init --help | grep -q -- "--embedder"
+          STAGE_DIR=$(mktemp -d)
+          STAGE_OUT=$(printf '{"op":"capabilities"}\n' | "$BIN" stage --state-dir "$STAGE_DIR")
+          rm -rf "$STAGE_DIR"
+          echo "$STAGE_OUT" | grep -q '"ok":true'
+
+      - name: Package (unix)
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf minsync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz minsync
+          mv minsync-${{ github.ref_name }}-${{ matrix.target }}.tar.gz "$GITHUB_WORKSPACE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: minsync-${{ matrix.target }}
+          path: minsync-${{ github.ref_name }}-${{ matrix.target }}.*
+          if-no-files-found: error
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -20,9 +94,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -96,7 +167,7 @@ jobs:
 
   release:
     name: publish github release
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
 
     steps:
@@ -112,7 +183,7 @@ jobs:
 
   publish-crate:
     name: publish to crates.io
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
 
     steps:
