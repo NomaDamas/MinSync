@@ -238,7 +238,7 @@ fn release_workflow_smokes_windows_cli_contract() {
 
 #[test]
 fn release_profile_strips_binaries() {
-    let manifest = read_file("Cargo.toml");
+    let manifest = read_file("Cargo.toml").replace("\r\n", "\n");
 
     assert!(
         manifest.contains("[profile.release]\nstrip = true"),
