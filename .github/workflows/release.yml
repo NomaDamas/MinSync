@@ -17,6 +17,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     container:
       image: buildpack-deps:jammy
+    defaults:
+      run:
+        shell: bash
 
     strategy:
       fail-fast: false
