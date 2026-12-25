@@ -13,15 +13,58 @@ use arrow_array::{
     new_null_array, Array, ArrayRef, FixedSizeListArray, ListArray, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use lancedb::table::FieldMetadataUpdate;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+const COMPRESSION_META_KEY: &str = "lance-encoding:compression";
+const COMPRESSION_LEVEL_META_KEY: &str = "lance-encoding:compression-level";
+const BSS_META_KEY: &str = "lance-encoding:bss";
+const ZSTD_COMPRESSION: &str = "zstd";
+const ZSTD_LEVEL: &str = "3";
+const BSS_ON: &str = "on";
+
+fn zstd_metadata() -> HashMap<String, String> {
+    HashMap::from([
+        (
+            COMPRESSION_META_KEY.to_string(),
+            ZSTD_COMPRESSION.to_string(),
+        ),
+        (
+            COMPRESSION_LEVEL_META_KEY.to_string(),
+            ZSTD_LEVEL.to_string(),
+        ),
+    ])
+}
+
+fn zstd_bss_metadata() -> HashMap<String, String> {
+    HashMap::from([
+        (
+            COMPRESSION_META_KEY.to_string(),
+            ZSTD_COMPRESSION.to_string(),
+        ),
+        (
+            COMPRESSION_LEVEL_META_KEY.to_string(),
+            ZSTD_LEVEL.to_string(),
+        ),
+        (BSS_META_KEY.to_string(), BSS_ON.to_string()),
+    ])
+}
+
+fn indices_item_field() -> Arc<Field> {
+    Arc::new(Field::new("item", DataType::UInt32, true).with_metadata(zstd_metadata()))
+}
+
+fn values_item_field() -> Arc<Field> {
+    Arc::new(Field::new("item", DataType::Float32, true).with_metadata(zstd_bss_metadata()))
+}
+
 fn indices_type() -> DataType {
-    DataType::List(Arc::new(Field::new("item", DataType::UInt32, true)))
+    DataType::List(indices_item_field())
 }
 
 fn values_type() -> DataType {
-    DataType::List(Arc::new(Field::new("item", DataType::Float32, true)))
+    DataType::List(values_item_field())
 }
 
 pub(super) fn sparse_fields() -> Vec<Field> {
@@ -62,13 +105,71 @@ pub(super) fn schema(dim: usize) -> Result<SchemaRef> {
     Ok(Arc::new(Schema::new(fields)))
 }
 
+pub(super) fn missing_compression_metadata_updates(
+    existing: &SchemaRef,
+) -> Vec<FieldMetadataUpdate> {
+    let mut updates = Vec::new();
+    if let Ok(field) = existing.field_with_name(SPARSE_INDICES_COLUMN) {
+        if let DataType::List(item) = field.data_type() {
+            if item
+                .metadata()
+                .get(COMPRESSION_META_KEY)
+                .map(String::as_str)
+                != Some(ZSTD_COMPRESSION)
+            {
+                updates.push(
+                    FieldMetadataUpdate::new(format!("{SPARSE_INDICES_COLUMN}.{}", item.name()))
+                        .set(COMPRESSION_META_KEY, ZSTD_COMPRESSION)
+                        .set(COMPRESSION_LEVEL_META_KEY, ZSTD_LEVEL),
+                );
+            }
+        }
+    }
+    if let Ok(field) = existing.field_with_name(SPARSE_VALUES_COLUMN) {
+        if let DataType::List(item) = field.data_type() {
+            if item
+                .metadata()
+                .get(COMPRESSION_META_KEY)
+                .map(String::as_str)
+                != Some(ZSTD_COMPRESSION)
+                || item.metadata().get(BSS_META_KEY).map(String::as_str) != Some(BSS_ON)
+            {
+                updates.push(
+                    FieldMetadataUpdate::new(format!("{SPARSE_VALUES_COLUMN}.{}", item.name()))
+                        .set(COMPRESSION_META_KEY, ZSTD_COMPRESSION)
+                        .set(COMPRESSION_LEVEL_META_KEY, ZSTD_LEVEL)
+                        .set(BSS_META_KEY, BSS_ON),
+                );
+            }
+        }
+    }
+    updates
+}
+
+fn data_types_match_ignoring_metadata(actual: &DataType, expected: &DataType) -> bool {
+    match (actual, expected) {
+        (DataType::List(a), DataType::List(b)) => {
+            a.name() == b.name()
+                && a.is_nullable() == b.is_nullable()
+                && data_types_match_ignoring_metadata(a.data_type(), b.data_type())
+        }
+        (DataType::FixedSizeList(a, da), DataType::FixedSizeList(b, db)) => {
+            da == db
+                && a.name() == b.name()
+                && a.is_nullable() == b.is_nullable()
+                && data_types_match_ignoring_metadata(a.data_type(), b.data_type())
+        }
+        _ => actual == expected,
+    }
+}
+
 pub(super) fn validate_schema(schema: &SchemaRef, dim: usize) -> Result<()> {
     validate_dimension(dim)?;
     for expected in sparse_fields() {
         let actual = schema
             .field_with_name(expected.name())
             .map_err(to_store_error)?;
-        if actual.data_type() != expected.data_type() {
+        if !data_types_match_ignoring_metadata(actual.data_type(), expected.data_type()) {
             return Err(MinSyncError::VectorStore(format!(
                 "LanceDB column {} must be {}",
                 expected.name(),
@@ -146,16 +247,8 @@ pub(super) fn chunks_to_batch(
     };
 
     let mut models = StringBuilder::new();
-    let mut indices = ListBuilder::new(UInt32Builder::new()).with_field(Arc::new(Field::new(
-        "item",
-        DataType::UInt32,
-        true,
-    )));
-    let mut values = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(Field::new(
-        "item",
-        DataType::Float32,
-        true,
-    )));
+    let mut indices = ListBuilder::new(UInt32Builder::new()).with_field(indices_item_field());
+    let mut values = ListBuilder::new(Float32Builder::new()).with_field(values_item_field());
     for chunk in chunks {
         match &chunk.sparse {
             Some((model, vector)) => {
@@ -297,16 +390,8 @@ pub(super) fn sparse_rows_to_batch(
     rows: &[&(String, SparseVector)],
 ) -> Result<RecordBatch> {
     let mut models = StringBuilder::new();
-    let mut indices = ListBuilder::new(UInt32Builder::new()).with_field(Arc::new(Field::new(
-        "item",
-        DataType::UInt32,
-        true,
-    )));
-    let mut values = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(Field::new(
-        "item",
-        DataType::Float32,
-        true,
-    )));
+    let mut indices = ListBuilder::new(UInt32Builder::new()).with_field(indices_item_field());
+    let mut values = ListBuilder::new(Float32Builder::new()).with_field(values_item_field());
     for (_, vector) in rows {
         models.append_value(model);
         indices.values().append_slice(vector.indices());

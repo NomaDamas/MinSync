@@ -9,7 +9,7 @@ use lancedb::Table;
 
 pub(super) const DEFAULT_INDEX_BUILD_THRESHOLD: usize = 256;
 pub(super) const DEFAULT_INDEX_OPTIMIZE_DELTA_THRESHOLD: usize = 10_000;
-pub(super) const DEFAULT_COMPACT_FRAGMENT_THRESHOLD: usize = 64;
+pub(super) const DEFAULT_COMPACT_FRAGMENT_THRESHOLD: usize = 16;
 pub(super) const DEFAULT_COMPACT_TARGET_ROWS: usize = 16_384;
 pub(super) const DEFAULT_BM25_FTS_MEMORY_LIMIT_MB: u64 = 256;
 pub(super) const DEFAULT_BM25_FTS_NUM_WORKERS: usize = 2;
@@ -192,6 +192,21 @@ pub(super) async fn compact_if_fragmented(
 }
 
 pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> Result<()> {
+    maintain_index_with_delta(table, indexing, indexing.index_optimize_delta_threshold).await
+}
+
+pub(super) async fn maintain_index_for_optimize(
+    table: &Table,
+    indexing: &IndexingConfig,
+) -> Result<()> {
+    maintain_index_with_delta(table, indexing, 1).await
+}
+
+async fn maintain_index_with_delta(
+    table: &Table,
+    indexing: &IndexingConfig,
+    min_unindexed: usize,
+) -> Result<()> {
     let indices = table.list_indices().await.map_err(to_store_error)?;
 
     if !indexing.build_ann_index {
@@ -220,7 +235,7 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
                 .map_err(to_store_error)?
                 .map(|stats| stats.num_unindexed_rows)
                 .unwrap_or(0);
-            if unindexed >= indexing.index_optimize_delta_threshold {
+            if unindexed >= min_unindexed.max(1) {
                 let mut options = OptimizeOptions::default();
                 options.index_names = Some(vec![index.name]);
                 table

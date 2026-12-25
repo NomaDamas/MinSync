@@ -4,17 +4,17 @@ use super::filters::{
 };
 use super::index::{
     bm25_fts_index_ready, bm25_fts_info, compact_if_fragmented, compaction_options,
-    drop_bm25_fts_index, maintain_bm25_fts_index, maintain_index, maintain_scalar_indexes,
-    needs_compaction, DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD,
+    drop_bm25_fts_index, maintain_bm25_fts_index, maintain_index, maintain_index_for_optimize,
+    maintain_scalar_indexes, needs_compaction, DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD,
     DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD,
 };
 use super::schema::{
     add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
     batch_to_hash_sparse, batch_to_query_hits, batch_to_scored_hits, batch_to_sparse_targets,
     batch_to_stored_chunks, bm25_tokens_field, bm25_tokens_to_batch, chunks_to_batch,
-    count_sparse_batch, dedupe_chunks, dedupe_documents, docs_to_batch, schema, score_sparse_batch,
-    sparse_fields, sparse_rows_to_batch, string_col, updates_to_batch, validate_schema,
-    validate_vector,
+    count_sparse_batch, dedupe_chunks, dedupe_documents, docs_to_batch,
+    missing_compression_metadata_updates, schema, score_sparse_batch, sparse_fields,
+    sparse_rows_to_batch, string_col, updates_to_batch, validate_schema, validate_vector,
 };
 use super::sparse_index::{
     self, LoadedSparseIndex, Scope, SegmentEntry, SparseManifest, MANIFEST_VERSION,
@@ -173,6 +173,9 @@ impl LanceDbInner {
                 Self::migrate(&table, &PathBuf::from(uri)).await?;
             }
             validate_schema(&table.schema().await.map_err(to_store_error)?, dim)?;
+            if !read_only {
+                Self::upgrade_compression_metadata(&table).await?;
+            }
             let empty = table.count_rows(None).await.map_err(to_store_error)? == 0;
             (table, empty)
         } else if read_only {
@@ -213,6 +216,18 @@ impl LanceDbInner {
     async fn needs_bm25_migration(table: &Table) -> Result<bool> {
         let schema = table.schema().await.map_err(to_store_error)?;
         Ok(schema.field_with_name(BM25_TOKENS_COLUMN).is_err())
+    }
+
+    async fn upgrade_compression_metadata(table: &Table) -> Result<()> {
+        let existing = table.schema().await.map_err(to_store_error)?;
+        let updates = missing_compression_metadata_updates(&existing);
+        if !updates.is_empty() {
+            table
+                .update_field_metadata(&updates)
+                .await
+                .map_err(to_store_error)?;
+        }
+        Ok(())
     }
 
     async fn migrate(table: &Table, store_dir: &std::path::Path) -> Result<()> {
@@ -1502,7 +1517,7 @@ impl LanceDbInner {
             self.maintain_bm25_index(1, false).await?;
         }
         maintain_index(&self.table, &self.indexing).await?;
-        self.prune().await?;
+        self.prune_with(chrono::Duration::seconds(60), true).await?;
         self.maintain_sparse_index(false).await
     }
 
@@ -1518,9 +1533,9 @@ impl LanceDbInner {
             .await
             .map_err(to_store_error)?;
         maintain_scalar_indexes(&self.table, 1).await?;
-        maintain_index(&self.table, &self.indexing).await?;
+        maintain_index_for_optimize(&self.table, &self.indexing).await?;
         self.maintain_bm25_index(1, true).await?;
-        self.prune().await?;
+        self.prune_with(chrono::Duration::zero(), true).await?;
         self.maintain_sparse_index(true).await
     }
 
@@ -1653,15 +1668,19 @@ impl LanceDbInner {
             self.maintain_bm25_index(DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD, false)
                 .await?;
         }
-        self.prune().await?;
+        self.prune_with(chrono::Duration::minutes(10), true).await?;
         self.maintain_sparse_index(false).await
     }
 
-    async fn prune(&self) -> Result<()> {
+    async fn prune_with(
+        &self,
+        older_than: chrono::Duration,
+        delete_unverified: bool,
+    ) -> Result<()> {
         self.table
             .optimize(OptimizeAction::Prune {
-                older_than: Some(chrono::Duration::minutes(10)),
-                delete_unverified: Some(false),
+                older_than: Some(older_than),
+                delete_unverified: Some(delete_unverified),
                 error_if_tagged_old_versions: None,
             })
             .await
