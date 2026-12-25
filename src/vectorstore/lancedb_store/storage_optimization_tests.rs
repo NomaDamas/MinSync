@@ -477,8 +477,10 @@ fn lossless_storage_optimization_benchmark_and_parity() {
     let baseline_dir = TempDir::new().expect("baseline dir");
     let optimized_dir = TempDir::new().expect("optimized dir");
 
-    let mut base_cfg = IndexingConfig::default();
-    base_cfg.compact_fragment_threshold = 64;
+    let base_cfg = IndexingConfig {
+        compact_fragment_threshold: 64,
+        ..IndexingConfig::default()
+    };
     let opt_cfg = IndexingConfig::default();
 
     let rt = tokio::runtime::Builder::new_current_thread()
