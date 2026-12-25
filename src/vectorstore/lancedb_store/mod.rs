@@ -5,6 +5,8 @@ mod inner;
 mod schema;
 mod sparse_index;
 #[cfg(test)]
+mod storage_optimization_tests;
+#[cfg(test)]
 mod store_index_tests;
 mod worker;
 
