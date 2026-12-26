@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "minsync"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5105,7 +5105,7 @@ dependencies = [
 
 [[package]]
 name = "minsync-node"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "inl-text",
  "minsync",
