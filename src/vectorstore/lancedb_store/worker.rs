@@ -1,7 +1,6 @@
 use super::inner::LanceDbInner;
 use super::{to_store_error, IndexingConfig};
 use crate::error::Result;
-use crate::hardware::Hardware;
 use crate::sparse::SparseVector;
 use crate::types::IndexState;
 use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk};
@@ -80,25 +79,11 @@ pub(super) fn run_worker(
     mut cmd_rx: async_mpsc::UnboundedReceiver<Command>,
     init_tx: mpsc::Sender<Result<()>>,
 ) {
-    let hw = Hardware::probe();
-    let workers = if read_only && hw.cores > 2 {
-        hw.tokio_worker_threads().min(3)
-    } else {
-        1
-    };
-    let rt = if workers > 1 {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .enable_all()
-            .build()
-            .map_err(to_store_error)
-    } else {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(to_store_error)
-    };
-    let rt = match rt {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(to_store_error)
+    {
         Ok(rt) => rt,
         Err(error) => {
             let _ = init_tx.send(Err(error));
