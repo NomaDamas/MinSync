@@ -109,6 +109,15 @@ impl Hardware {
         }
     }
 
+    pub fn sparse_index_memory_postings(&self) -> usize {
+        match self.total_ram_bytes {
+            Some(bytes) if bytes <= 8 * GIB => 4_000_000,
+            Some(bytes) if bytes <= 16 * GIB => 8_000_000,
+            None if self.cores <= 4 => 4_000_000,
+            _ => 32_000_000,
+        }
+    }
+
     pub fn bm25_fts_num_workers(&self) -> usize {
         if self.is_low_spec() {
             1
@@ -457,5 +466,12 @@ mod tests {
         assert_eq!(sixteen_core.lance_cpu_threads_override(None), None);
         assert_eq!(sixteen_core.lance_cpu_threads_override(Some("2")), Some(3));
         assert_eq!(sixteen_core.lance_cpu_threads_override(Some("4")), None);
+    }
+
+    #[test]
+    fn sparse_index_memory_postings_scales_with_host_ram() {
+        assert_eq!(win(8, 4, None).sparse_index_memory_postings(), 4_000_000);
+        assert_eq!(win(16, 8, None).sparse_index_memory_postings(), 8_000_000);
+        assert_eq!(win(32, 16, None).sparse_index_memory_postings(), 32_000_000);
     }
 }

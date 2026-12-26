@@ -1299,55 +1299,73 @@ impl LanceDbInner {
                         };
                     return self.fetch_scored_hits(model, &ranked, None).await.map(Some);
                 }
-                let ranked = match loaded.score_all_sorted(vector, None, None) {
+                let mut ranked = match loaded.score_ranked_lazy(vector, None) {
                     Ok(ranked) => ranked,
                     Err(error) => {
                         tracing::warn!("sparse inverted index failed, scanning instead: {error}");
                         return Ok(None);
                     }
                 };
-                self.fetch_filtered_ranked_hits(model, &ranked, None, topk)
-                    .await
-                    .map(Some)
+                self.fetch_filtered_ranked_hits_lazy(
+                    model,
+                    &loaded,
+                    &mut ranked,
+                    None,
+                    None,
+                    None,
+                    topk,
+                )
+                .await
+                .map(Some)
             }
             Scope::Unknown => {
                 let sql = filter.map(filter_to_sql).transpose()?;
-                let ranked =
-                    match loaded.score_all_sorted(vector, overlay_upserted, overlay_deleted) {
-                        Ok(ranked) => ranked,
-                        Err(error) => {
-                            tracing::warn!(
-                                "sparse inverted index failed, scanning instead: {error}"
-                            );
-                            return Ok(None);
-                        }
-                    };
-                self.fetch_filtered_ranked_hits(model, &ranked, sql.as_deref(), topk)
-                    .await
-                    .map(Some)
+                let mut ranked = match loaded.score_ranked_lazy(vector, overlay_upserted) {
+                    Ok(ranked) => ranked,
+                    Err(error) => {
+                        tracing::warn!("sparse inverted index failed, scanning instead: {error}");
+                        return Ok(None);
+                    }
+                };
+                self.fetch_filtered_ranked_hits_lazy(
+                    model,
+                    &loaded,
+                    &mut ranked,
+                    overlay_upserted,
+                    overlay_deleted,
+                    sql.as_deref(),
+                    topk,
+                )
+                .await
+                .map(Some)
             }
         }
     }
 
-    async fn fetch_filtered_ranked_hits(
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_filtered_ranked_hits_lazy(
         &self,
         model: &str,
-        ranked: &[(f32, String)],
+        loaded: &sparse_index::LoadedSparseIndex,
+        ranked: &mut sparse_index::LazyRankedSparse,
+        overlay_upserted: Option<&HashMap<String, SparseVector>>,
+        overlay_deleted: Option<&HashSet<String>>,
         sql_filter: Option<&str>,
         topk: usize,
     ) -> Result<Vec<QueryHit>> {
         if ranked.is_empty() || topk == 0 {
             return Ok(Vec::new());
         }
-        let mut collected = Vec::with_capacity(topk.min(ranked.len()));
-        let mut offset = 0usize;
+        let mut collected = Vec::with_capacity(topk.min(ranked.remaining()));
         let mut chunk_size = topk.saturating_mul(4).clamp(64, RESCORE_CHUNK);
-        while offset < ranked.len() && collected.len() < topk {
-            let end = (offset + chunk_size).min(ranked.len());
-            let slice = &ranked[offset..end];
-            let hits = self.fetch_scored_hits(model, slice, sql_filter).await?;
+        while ranked.remaining() > 0 && collected.len() < topk {
+            let slice =
+                ranked.resolve_next_chunk(loaded, overlay_upserted, overlay_deleted, chunk_size)?;
+            if slice.is_empty() {
+                break;
+            }
+            let hits = self.fetch_scored_hits(model, &slice, sql_filter).await?;
             collected.extend(hits);
-            offset = end;
             chunk_size = chunk_size.saturating_mul(2).min(RESCORE_CHUNK);
         }
         collected.truncate(topk);

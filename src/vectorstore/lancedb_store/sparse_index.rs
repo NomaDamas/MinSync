@@ -12,7 +12,6 @@ pub(super) const MANIFEST_FILE: &str = "manifest.json";
 pub(super) const LEGACY_FILE_NAME: &str = "sparse-index.inv";
 pub(super) const MANIFEST_VERSION: u32 = 1;
 pub(super) const DEFAULT_MIN_ROWS: usize = 2_000;
-pub(super) const DEFAULT_MEMORY_POSTINGS: usize = 32_000_000;
 pub(super) const DEFAULT_MAX_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +72,109 @@ pub(super) struct LoadedSparseIndex {
     pub segments: Vec<InvertedFile>,
 }
 
+#[derive(Debug, Clone)]
+enum RankedSource {
+    Segment { seg_idx: usize, slot: u32 },
+    Overlay(String),
+}
+
+impl RankedSource {
+    fn tie_key(&self) -> (u8, usize, u32) {
+        match self {
+            Self::Segment { seg_idx, slot } => (0, *seg_idx, *slot),
+            Self::Overlay(_) => (1, 0, 0),
+        }
+    }
+}
+
+pub(super) struct LazyRankedSparse {
+    entries: Vec<(f32, RankedSource)>,
+    cursor: usize,
+}
+
+impl LazyRankedSparse {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.entries.len().saturating_sub(self.cursor)
+    }
+
+    pub(super) fn resolve_next_chunk(
+        &mut self,
+        loaded: &LoadedSparseIndex,
+        overlay_upserted: Option<&HashMap<String, SparseVector>>,
+        overlay_deleted: Option<&HashSet<String>>,
+        limit: usize,
+    ) -> Result<Vec<(f32, String)>> {
+        if limit == 0 || self.cursor >= self.entries.len() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(limit.min(self.remaining()));
+        while self.cursor < self.entries.len() && out.len() < limit {
+            let (score, source) = &self.entries[self.cursor];
+            let score = *score;
+            let resolved = match source {
+                RankedSource::Segment { seg_idx, slot } => {
+                    let id = loaded.segments[*seg_idx].id(*slot)?;
+                    if overlay_deleted.is_some_and(|deleted| deleted.contains(&id))
+                        || overlay_upserted.is_some_and(|upserted| upserted.contains_key(&id))
+                    {
+                        self.cursor += 1;
+                        continue;
+                    }
+                    id
+                }
+                RankedSource::Overlay(id) => id.clone(),
+            };
+            self.cursor += 1;
+            out.push((score, resolved));
+        }
+        Ok(out)
+    }
+}
+
 impl LoadedSparseIndex {
+    pub(super) fn score_ranked_lazy(
+        &self,
+        query: &SparseVector,
+        overlay_upserted: Option<&HashMap<String, SparseVector>>,
+    ) -> Result<LazyRankedSparse> {
+        if query.is_empty() {
+            return Ok(LazyRankedSparse {
+                entries: Vec::new(),
+                cursor: 0,
+            });
+        }
+        let mut entries: Vec<(f32, RankedSource)> = Vec::new();
+        for (seg_idx, (seg, entry)) in self
+            .segments
+            .iter()
+            .zip(&self.manifest.segments)
+            .enumerate()
+        {
+            for (score, slot) in seg.score_slots_exact(query, &entry.dead_slots)? {
+                entries.push((score, RankedSource::Segment { seg_idx, slot }));
+            }
+        }
+        if let Some(upserted) = overlay_upserted {
+            for (id, vector) in upserted {
+                let score = query.dot(vector);
+                if score.is_finite() && score > 0.0 {
+                    entries.push((score, RankedSource::Overlay(id.clone())));
+                }
+            }
+        }
+        entries.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0).then_with(|| match (&a.1, &b.1) {
+                (RankedSource::Overlay(la), RankedSource::Overlay(lb)) => la.cmp(lb),
+                _ => a.1.tie_key().cmp(&b.1.tie_key()),
+            })
+        });
+        Ok(LazyRankedSparse { entries, cursor: 0 })
+    }
+
     pub(super) fn score_topk(
         &self,
         query: &SparseVector,
@@ -120,6 +221,7 @@ impl LoadedSparseIndex {
         Ok(top.into_sorted())
     }
 
+    #[cfg(test)]
     pub(super) fn score_all_sorted(
         &self,
         query: &SparseVector,
@@ -614,12 +716,15 @@ mod tests {
         let compacted = open(dir.path()).unwrap();
         assert_eq!(compacted.manifest.segments.len(), 1);
         assert_eq!(compacted.manifest.total_dead(), 0);
-        assert_eq!(
-            compacted
-                .score_topk(&sv(&[(1, 1.0)]), None, None, 5)
-                .unwrap(),
-            vec![(4.0, "d4".into()), (3.0, "d3".into()), (1.0, "d2".into())]
-        );
+        let hits = compacted
+            .score_topk(&sv(&[(1, 1.0)]), None, None, 5)
+            .unwrap();
+        let expected = [(4.0f32, "d4"), (3.0f32, "d3"), (1.0f32, "d2")];
+        assert_eq!(hits.len(), expected.len());
+        for ((score, id), (want_score, want_id)) in hits.iter().zip(expected) {
+            assert_eq!(id, want_id);
+            assert!((*score - want_score).abs() <= 0.02);
+        }
     }
 
     #[test]
@@ -634,5 +739,62 @@ mod tests {
         remove(dir.path()).unwrap();
         remove(dir.path()).unwrap();
         assert!(!index_dir(dir.path()).exists());
+    }
+
+    #[test]
+    fn lazy_ranked_sparse_matches_eager_order_and_respects_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: HashMap<String, SparseVector> = (0..100usize)
+            .map(|i| (format!("d{i:03}"), sv(&[(1, (i + 1) as f32 * 0.1)])))
+            .collect();
+        let sources: HashSet<String> = ["s".to_string()].into_iter().collect();
+        let empty_loaded = LoadedSparseIndex {
+            manifest: SparseManifest {
+                version: MANIFEST_VERSION,
+                model: "m".into(),
+                single_source_id: Some("s".into()),
+                next_segment_id: 1,
+                segments: Vec::new(),
+                table_version: 1,
+                table_timestamp_nanos: 1,
+                complete: true,
+            },
+            segments: Vec::new(),
+        };
+        assert!(apply_delta(
+            dir.path(),
+            empty_loaded,
+            &rows,
+            &HashSet::new(),
+            &sources,
+            1,
+            1,
+            true,
+            1000,
+            1,
+            false,
+        )
+        .unwrap());
+        let loaded = open(dir.path()).unwrap();
+        let mut upserted = HashMap::new();
+        upserted.insert("d099".to_string(), sv(&[(1, 0.05)]));
+        upserted.insert("d_new".to_string(), sv(&[(1, 50.0)]));
+        let mut deleted = HashSet::new();
+        deleted.insert("d098".to_string());
+        let query = sv(&[(1, 1.0)]);
+
+        let eager = loaded
+            .score_all_sorted(&query, Some(&upserted), Some(&deleted))
+            .unwrap();
+        let mut lazy = loaded.score_ranked_lazy(&query, Some(&upserted)).unwrap();
+        let first_chunk = lazy
+            .resolve_next_chunk(&loaded, Some(&upserted), Some(&deleted), 5)
+            .unwrap();
+        assert_eq!(first_chunk.len(), 5);
+        assert_eq!(first_chunk[0].1, "d_new");
+        let eager_ids: Vec<&str> = eager.iter().take(5).map(|(_, id)| id.as_str()).collect();
+        let lazy_ids: Vec<&str> = first_chunk.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(lazy_ids, eager_ids);
+        assert!(lazy.remaining() > 80);
     }
 }

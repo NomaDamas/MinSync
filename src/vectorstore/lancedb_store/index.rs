@@ -44,7 +44,7 @@ impl Default for IndexingConfig {
             build_ann_index: true,
             sparse_inverted_index: true,
             sparse_index_min_rows: super::sparse_index::DEFAULT_MIN_ROWS,
-            sparse_index_memory_postings: super::sparse_index::DEFAULT_MEMORY_POSTINGS,
+            sparse_index_memory_postings: Hardware::probe().sparse_index_memory_postings(),
             bm25_inverted_index: true,
             bm25_index_min_rows: super::bm25_index::DEFAULT_MIN_ROWS,
             bm25_language: crate::bm25::tokenizer::DEFAULT_LANGUAGE.to_string(),
