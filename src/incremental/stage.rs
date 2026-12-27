@@ -596,8 +596,7 @@ impl StageRun {
     }
 
     pub fn finish(mut self) -> Result<FinishReport> {
-        // Every record is already durable and held in `self.ledger`; close
-        // the journal handle so removing the file below works on Windows too.
+        self.journal.sync()?;
         drop(self.journal);
         let items: Vec<SourceItem> = self
             .items

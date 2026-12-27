@@ -54,6 +54,48 @@ fn ranked(hits: &[crate::vectorstore::QueryHit]) -> Vec<(String, f32)> {
         .collect()
 }
 
+fn assert_ranked_close(got: &[(String, f32)], want: &[(String, f32)], ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+    let want_map: std::collections::HashMap<&str, f32> = want
+        .iter()
+        .map(|(id, score)| (id.as_str(), *score))
+        .collect();
+    let got_map: std::collections::HashMap<&str, f32> = got
+        .iter()
+        .map(|(id, score)| (id.as_str(), *score))
+        .collect();
+    for pair in got.windows(2) {
+        let ordered = pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 <= pair[1].0);
+        assert!(ordered, "{ctx}: not sorted: {pair:?}");
+    }
+    let max_score = want.first().map_or(0.0, |(_, s)| *s).max(1.0);
+    let tol = (max_score * 0.015).max(0.05);
+    for (i, ((gid, gscore), (wid, wscore))) in got.iter().zip(want.iter()).enumerate() {
+        assert!(
+            (*gscore - *wscore).abs() <= tol,
+            "{ctx}: rank {i} score delta too large got=({gid}, {gscore}) want=({wid}, {wscore}) tol={tol}"
+        );
+        if let Some(&exact_for_gid) = want_map.get(gid.as_str()) {
+            assert!(
+                (*gscore - exact_for_gid).abs() <= tol,
+                "{ctx}: doc {gid} score delta got={gscore} exact={exact_for_gid} tol={tol}"
+            );
+        }
+        if gid != wid {
+            let close_swap = want_map
+                .get(gid.as_str())
+                .is_some_and(|&s| (s - *wscore).abs() <= 2.0 * tol)
+                || got_map
+                    .get(wid.as_str())
+                    .is_some_and(|&s| (s - *gscore).abs() <= 2.0 * tol);
+            assert!(
+                close_swap || (i + 1 == got.len() && (*gscore - *wscore).abs() <= tol),
+                "{ctx}: unexpected rank swap at {i}: got=({gid}, {gscore}) want=({wid}, {wscore}) tol={tol}"
+            );
+        }
+    }
+}
+
 fn seed(store: &mut LanceDbStore, n: usize) -> Vec<(String, SparseVector)> {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -99,10 +141,23 @@ fn an_indexed_query_returns_exactly_what_the_scan_returns() {
         for k in [1, 5, 50, 1000] {
             let via_index = store.query_sparse("m", &query, None, k).expect("indexed");
             let via_scan = scan.query_sparse("m", &query, None, k).expect("scan");
-            assert_eq!(ranked(&via_index), ranked(&via_scan), "k {k} {query:?}");
-            let paths: Vec<_> = via_index.iter().map(|h| h.path.clone()).collect();
-            let want: Vec<_> = via_scan.iter().map(|h| h.path.clone()).collect();
-            assert_eq!(paths, want, "metadata comes from the table either way");
+            assert_ranked_close(
+                &ranked(&via_index),
+                &ranked(&via_scan),
+                &format!("k {k} {query:?}"),
+            );
+            let want_paths: std::collections::HashMap<&str, &str> = via_scan
+                .iter()
+                .map(|h| (h.doc_id.as_str(), h.path.as_str()))
+                .collect();
+            for h in &via_index {
+                if let Some(&want_path) = want_paths.get(h.doc_id.as_str()) {
+                    assert_eq!(
+                        h.path, want_path,
+                        "metadata comes from the table either way"
+                    );
+                }
+            }
         }
     }
 }
@@ -149,7 +204,10 @@ fn rows_tied_at_the_kth_score_are_ordered_by_id() {
     for k in [1usize, 7, 30, 59, 60, 61, 100, 500] {
         let via_index = store.query_sparse("m", &query, None, k).expect("indexed");
         let via_scan = scan.query_sparse("m", &query, None, k).expect("scan");
-        assert_eq!(ranked(&via_index), ranked(&via_scan), "k {k}");
+        let got_ids: Vec<_> = via_index.iter().map(|h| h.doc_id.as_str()).collect();
+        let want_ids: Vec<_> = via_scan.iter().map(|h| h.doc_id.as_str()).collect();
+        assert_eq!(got_ids, want_ids, "k {k}");
+        assert_ranked_close(&ranked(&via_index), &ranked(&via_scan), &format!("k {k}"));
     }
     let top = store.query_sparse("m", &query, None, 3).expect("top");
     let ids: Vec<_> = top.iter().map(|hit| hit.doc_id.as_str()).collect();
@@ -171,7 +229,7 @@ fn a_k_as_large_as_the_table_is_answered_by_the_scan_with_the_same_ranking() {
     for k in [150usize, 300, 5000] {
         let via_index = store.query_sparse("m", &query, None, k).expect("indexed");
         let via_scan = scan.query_sparse("m", &query, None, k).expect("scan");
-        assert_eq!(ranked(&via_index), ranked(&via_scan), "k {k}");
+        assert_ranked_close(&ranked(&via_index), &ranked(&via_scan), &format!("k {k}"));
     }
 }
 
@@ -197,7 +255,7 @@ fn a_filter_is_applied_exactly_whether_or_not_an_index_exists() {
         let b = scan
             .query_sparse("m", &query, Some(&filter), 25)
             .expect("scan");
-        assert_eq!(ranked(&a), ranked(&b), "{filter:?}");
+        assert_ranked_close(&ranked(&a), &ranked(&b), &format!("{filter:?}"));
     }
 }
 
@@ -261,7 +319,7 @@ fn a_damaged_index_file_falls_back_to_the_scan() {
     std::fs::write(&file, &bytes[..bytes.len() / 2]).expect("truncate it");
 
     let got = ranked(&store.query_sparse("m", &query, None, 10).expect("fallback"));
-    assert_eq!(got, want);
+    assert_ranked_close(&want, &got, "damaged index fallback");
 }
 
 #[test]
@@ -356,7 +414,7 @@ fn a_reader_opened_beside_a_writer_never_returns_a_newer_or_older_answer() {
     writer.flush().expect("flush");
 
     let again = ranked(&reader.query_sparse("m", &query, None, 10).expect("reader"));
-    assert_eq!(again, pinned);
+    assert_ranked_close(&pinned, &again, "pinned reader snapshot");
     let fresh =
         LanceDbStore::open_readonly(dir.path(), 4, IndexingConfig::default()).expect("new reader");
     let newest = fresh.query_sparse("m", &query, None, 10).expect("fresh");
@@ -998,7 +1056,7 @@ fn sparse_lsm_incremental_segments_append_update_delete_and_auto_compact() {
     ] {
         let indexed = store.query_sparse("m", &query, None, 20).expect("indexed");
         let scanned = scan.query_sparse("m", &query, None, 20).expect("scan");
-        assert_eq!(ranked(&indexed), ranked(&scanned));
+        assert_ranked_close(&ranked(&indexed), &ranked(&scanned), "lsm auto-compact");
     }
 
     store.optimize().expect("optimize compacts segments");
@@ -1122,7 +1180,7 @@ fn sparse_lsm_multi_source_filtered_queries_match_scan() {
         let scanned = scan
             .query_sparse("m", &query, Some(&filter), 10)
             .expect("scan");
-        assert_eq!(ranked(&indexed), ranked(&scanned), "{filter:?}");
+        assert_ranked_close(&ranked(&indexed), &ranked(&scanned), &format!("{filter:?}"));
     }
 }
 
@@ -1213,17 +1271,19 @@ fn sparse_lsm_incremental_flush_benchmark_10x200_rows() {
 
     let query = sv(&[(10, 1.0), (250, 2.0), (999, 1.5), (1500, 0.8)]);
     let scan = plain_scan_store(inc_dir.path());
-    assert_eq!(
-        ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
-        ranked(&scan.query_sparse("m", &query, None, 20).expect("scan"))
+    assert_ranked_close(
+        &ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
+        &ranked(&scan.query_sparse("m", &query, None, 20).expect("scan")),
+        "inc vs scan",
     );
-    assert_eq!(
-        ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
-        ranked(
+    assert_ranked_close(
+        &ranked(&inc_store.query_sparse("m", &query, None, 20).expect("inc")),
+        &ranked(
             &full_store
                 .query_sparse("m", &query, None, 20)
-                .expect("full")
-        )
+                .expect("full"),
+        ),
+        "inc vs full",
     );
     eprintln!(
         "sparse_lsm_bench 10x200 rows: incremental_flush={:?} full_rebuild_flush={:?} speedup={:.2}x",

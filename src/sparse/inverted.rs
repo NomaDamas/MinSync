@@ -9,7 +9,12 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"MSINVIDX";
-const FORMAT: u32 = 3;
+const FORMAT_V3: u32 = 3;
+const FORMAT_V4: u32 = 4;
+const FORMAT: u32 = FORMAT_V4;
+const BLOCK_F32_FLAG: u8 = 0x80;
+const MIN_QUANT_WEIGHT: f32 = 1e-12;
+const MAX_QUANT_WEIGHT: f32 = 256.0;
 const FOOTER_LEN: usize = 96;
 const DIR_ENTRY: usize = 16;
 const BLOCK: usize = 128;
@@ -106,11 +111,29 @@ fn unpack(bytes: &[u8], width: u32, out: &mut [u32]) {
     }
 }
 
+fn use_quantized_weights(max_weight: f32) -> bool {
+    max_weight.is_finite() && (MIN_QUANT_WEIGHT..=MAX_QUANT_WEIGHT).contains(&max_weight)
+}
+
+fn quantize_weight(weight: f32, max_weight: f32) -> u8 {
+    ((weight / max_weight) * 255.0).round().clamp(1.0, 255.0) as u8
+}
+
 fn encode_posting_list(
     list: &mut [(u32, f32)],
     gaps: &mut [u32; BLOCK],
     written: u64,
     chunk: &mut Vec<u8>,
+) -> Result<(u64, u32, f32)> {
+    encode_posting_list_with_format(list, gaps, written, chunk, FORMAT)
+}
+
+fn encode_posting_list_with_format(
+    list: &mut [(u32, f32)],
+    gaps: &mut [u32; BLOCK],
+    written: u64,
+    chunk: &mut Vec<u8>,
+    format: u32,
 ) -> Result<(u64, u32, f32)> {
     list.sort_unstable_by_key(|&(slot, _)| slot);
     if list.windows(2).any(|pair| pair[0].0 == pair[1].0) {
@@ -121,6 +144,7 @@ fn encode_posting_list(
         return Ok((offset, 0, 0.0));
     }
     let max_weight = list.iter().map(|&(_, weight)| weight).fold(0.0, f32::max);
+    let quantized = format == FORMAT_V4 && use_quantized_weights(max_weight);
     let mut next = 0u64;
     for block in list.chunks(BLOCK) {
         let mut widest = 0u32;
@@ -130,10 +154,21 @@ fn encode_posting_list(
             widest |= *gap;
         }
         let width = 32 - widest.leading_zeros();
-        chunk.push(width as u8);
+        let header = if format == FORMAT_V4 && !quantized {
+            (width as u8) | BLOCK_F32_FLAG
+        } else {
+            width as u8
+        };
+        chunk.push(header);
         pack(&gaps[..block.len()], width, chunk);
-        for &(_, weight) in block {
-            chunk.extend_from_slice(&weight.to_le_bytes());
+        if quantized {
+            for &(_, weight) in block {
+                chunk.push(quantize_weight(weight, max_weight));
+            }
+        } else {
+            for &(_, weight) in block {
+                chunk.extend_from_slice(&weight.to_le_bytes());
+            }
         }
     }
     Ok((offset, list.len() as u32, max_weight))
@@ -141,6 +176,34 @@ fn encode_posting_list(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_index_file(
+    out: BufWriter<NamedTempFile>,
+    final_path: &Path,
+    meta: StoredMeta,
+    table_version: u64,
+    table_timestamp_nanos: u128,
+    postings_len: u64,
+    postings_total: u64,
+    directory: &[(u64, u32, f32)],
+    sorted_ids: &[&str],
+    passes: usize,
+) -> Result<IndexStats> {
+    finalize_index_file_with_format(
+        out,
+        final_path,
+        meta,
+        table_version,
+        table_timestamp_nanos,
+        postings_len,
+        postings_total,
+        directory,
+        sorted_ids,
+        passes,
+        FORMAT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_index_file_with_format(
     mut out: BufWriter<NamedTempFile>,
     final_path: &Path,
     meta: StoredMeta,
@@ -151,6 +214,7 @@ fn finalize_index_file(
     directory: &[(u64, u32, f32)],
     sorted_ids: &[&str],
     passes: usize,
+    format: u32,
 ) -> Result<IndexStats> {
     let rows = sorted_ids.len();
     let meta_bytes = serde_json::to_vec(&meta).map_err(corrupt)?;
@@ -183,7 +247,7 @@ fn finalize_index_file(
         + FOOTER_LEN as u64;
     let mut footer = Vec::with_capacity(FOOTER_LEN);
     footer.extend_from_slice(MAGIC);
-    footer.extend_from_slice(&FORMAT.to_le_bytes());
+    footer.extend_from_slice(&format.to_le_bytes());
     footer.extend_from_slice(&0u32.to_le_bytes());
     footer.extend_from_slice(&table_version.to_le_bytes());
     footer.extend_from_slice(&table_timestamp_nanos.to_le_bytes());
@@ -222,6 +286,7 @@ pub struct IndexBuilder {
     table_version: u64,
     table_timestamp_nanos: u128,
     memory_postings: usize,
+    format: u32,
 
     ids: Vec<String>,
     source_tracker: SourceTracker,
@@ -251,6 +316,24 @@ impl IndexBuilder {
         table_timestamp_nanos: u128,
         memory_postings: usize,
     ) -> Result<Self> {
+        Self::new_with_format(
+            path,
+            model,
+            table_version,
+            table_timestamp_nanos,
+            memory_postings,
+            FORMAT,
+        )
+    }
+
+    fn new_with_format(
+        path: &Path,
+        model: &str,
+        table_version: u64,
+        table_timestamp_nanos: u128,
+        memory_postings: usize,
+        format: u32,
+    ) -> Result<Self> {
         if path.parent().is_none() {
             return Err(corrupt("the index path has no directory"));
         }
@@ -260,6 +343,7 @@ impl IndexBuilder {
             table_version,
             table_timestamp_nanos,
             memory_postings: memory_postings.max(1),
+            format,
             ids: Vec::new(),
             source_tracker: SourceTracker::Empty,
             counts: Vec::new(),
@@ -432,7 +516,13 @@ impl IndexBuilder {
         let mut gaps = [0u32; BLOCK];
         for window in self.start.windows(2) {
             let list = &mut self.flat[window[0]..window[1]];
-            let entry = encode_posting_list(list, &mut gaps, self.written, &mut chunk)?;
+            let entry = encode_posting_list_with_format(
+                list,
+                &mut gaps,
+                self.written,
+                &mut chunk,
+                self.format,
+            )?;
             self.directory.push(entry);
             if chunk.len() >= 64 << 10 {
                 out.write_all(&chunk)?;
@@ -462,7 +552,7 @@ impl IndexBuilder {
         for (id, &slot) in &self.slot_by_id {
             by_slot[slot as usize] = id;
         }
-        finalize_index_file(
+        finalize_index_file_with_format(
             out,
             &self.final_path,
             StoredMeta {
@@ -476,6 +566,7 @@ impl IndexBuilder {
             &self.directory,
             &by_slot,
             self.ranges.len(),
+            self.format,
         )
         .map(Some)
     }
@@ -662,23 +753,34 @@ fn for_each_posting(
     bytes: &[u8],
     count: usize,
     rows: usize,
+    format: u32,
+    max_weight: f32,
     mut visit: impl FnMut(u32, f32),
 ) -> Result<()> {
     let (mut at, mut remaining, mut next) = (0usize, count, 0u64);
     let mut gaps = [0u32; BLOCK];
+    let scale = max_weight / 255.0;
     while remaining > 0 {
         let n = remaining.min(BLOCK);
-        let width = *bytes
+        let header = *bytes
             .get(at)
-            .ok_or_else(|| corrupt("a posting list ends before its last block"))?
-            as u32;
+            .ok_or_else(|| corrupt("a posting list ends before its last block"))?;
+        let (width, raw_f32) = if format == FORMAT_V3 {
+            (header as u32, true)
+        } else {
+            (
+                (header & !BLOCK_F32_FLAG) as u32,
+                (header & BLOCK_F32_FLAG) != 0,
+            )
+        };
         if width > 32 {
             return Err(corrupt(format!("a block has a gap width of {width} bits")));
         }
         at += 1;
         let packed = (n * width as usize).div_ceil(8);
         let weights_at = at + packed;
-        let end = weights_at + n * 4;
+        let weight_bytes = if raw_f32 { n * 4 } else { n };
+        let end = weights_at + weight_bytes;
         if end > bytes.len() {
             return Err(corrupt("a posting list ends inside a block"));
         }
@@ -688,10 +790,19 @@ fn for_each_posting(
             if slot >= rows as u64 {
                 return Err(corrupt(format!("a posting names row {slot} of {rows}")));
             }
-            let weight = f32_at(bytes, weights_at + i * 4);
-            if !weight.is_finite() || weight < 0.0 {
-                return Err(corrupt("a posting weight is not finite and non-negative"));
-            }
+            let weight = if raw_f32 {
+                let w = f32_at(bytes, weights_at + i * 4);
+                if !w.is_finite() || w < 0.0 {
+                    return Err(corrupt("a posting weight is not finite and non-negative"));
+                }
+                w
+            } else {
+                let q = bytes[weights_at + i];
+                if q == 0 {
+                    return Err(corrupt("a quantized posting weight is zero"));
+                }
+                (q as f32) * scale
+            };
             visit(slot as u32, weight);
             next = slot + 1;
         }
@@ -708,10 +819,12 @@ struct List {
     offset: u64,
     bytes: usize,
     count: usize,
+    max_weight: f32,
 }
 
 pub struct InvertedFile {
     file: File,
+    format: u32,
     meta: IndexMeta,
     rows: usize,
     terms: usize,
@@ -735,7 +848,7 @@ impl InvertedFile {
             return Err(corrupt("not an index file"));
         }
         let format = u32_at(&footer, 8);
-        if format != FORMAT {
+        if format != FORMAT_V3 && format != FORMAT_V4 {
             return Err(corrupt(format!("unsupported format {format}")));
         }
         let table_version = u64_at(&footer, 16);
@@ -770,6 +883,7 @@ impl InvertedFile {
         let id_blob_at = id_offsets_at + (rows + 1) * 8;
         Ok(Self {
             file,
+            format,
             meta: IndexMeta {
                 model: stored.model,
                 source_id: stored.source_id,
@@ -833,6 +947,7 @@ impl InvertedFile {
             offset,
             bytes: (end - offset) as usize,
             count: count as usize,
+            max_weight,
         }))
     }
 
@@ -846,7 +961,14 @@ impl InvertedFile {
         };
         let mut buffer = vec![0u8; list.bytes];
         read_exact_at(&self.file, &mut buffer, list.offset)?;
-        for_each_posting(&buffer, list.count, self.rows, visit)
+        for_each_posting(
+            &buffer,
+            list.count,
+            self.rows,
+            self.format,
+            list.max_weight,
+            visit,
+        )
     }
 
     pub fn id(&self, slot: u32) -> Result<String> {
@@ -955,17 +1077,24 @@ impl InvertedFile {
             };
             buffer.resize(list.bytes, 0);
             read_exact_at(&self.file, &mut buffer, list.offset)?;
-            for_each_posting(&buffer, list.count, self.rows, |slot, d_weight| {
-                let idx = slot as usize;
-                if dead_mask.as_ref().is_some_and(|mask| mask[idx]) {
-                    return;
-                }
-                if !seen[idx] {
-                    seen[idx] = true;
-                    touched.push(slot);
-                }
-                scores[idx] += q_weight * d_weight;
-            })?;
+            for_each_posting(
+                &buffer,
+                list.count,
+                self.rows,
+                self.format,
+                list.max_weight,
+                |slot, d_weight| {
+                    let idx = slot as usize;
+                    if dead_mask.as_ref().is_some_and(|mask| mask[idx]) {
+                        return;
+                    }
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        touched.push(slot);
+                    }
+                    scores[idx] += q_weight * d_weight;
+                },
+            )?;
         }
         let mut hits: Vec<(f32, u32)> = touched
             .into_iter()
@@ -1024,14 +1153,68 @@ mod tests {
         top.into_sorted()
     }
 
+    fn quantization_error_bound(index: &InvertedFile, query: &SparseVector) -> f32 {
+        let mut bound = 0.0f32;
+        for (&term, &q_weight) in query.indices().iter().zip(query.values()) {
+            if let Ok(Some(list)) = index.list(term) {
+                if index.format == FORMAT_V4 && use_quantized_weights(list.max_weight) {
+                    bound += q_weight * (list.max_weight / 255.0);
+                }
+            }
+        }
+        bound + 1e-4
+    }
+
     fn assert_exact(index: &InvertedFile, rows: &Rows, query: &SparseVector, k: usize, ctx: &str) {
         let want = full_scan(rows, query, k);
         let got = index.score_exact(query, &[], k).unwrap();
-        assert_eq!(got, want, "{ctx}");
+        if index.format == FORMAT_V3 {
+            assert_eq!(got, want, "{ctx}");
+            return;
+        }
+        assert_eq!(got.len(), want.len(), "{ctx}: len mismatch");
+        let bound = quantization_error_bound(index, query);
+        let row_map: HashMap<&str, &SparseVector> =
+            rows.iter().map(|(id, vec)| (id.as_str(), vec)).collect();
+        for pair in got.windows(2) {
+            let ordered =
+                pair[0].0 > pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 <= pair[1].1);
+            assert!(ordered, "{ctx}: not sorted: {pair:?}");
+        }
+        for (got_score, got_id) in &got {
+            let exact = query.dot(row_map[got_id.as_str()]);
+            let err = (got_score - exact).abs();
+            assert!(
+                err <= bound + exact * 1e-4,
+                "{ctx}: id={got_id} got={got_score} exact={exact} err={err} bound={bound}"
+            );
+        }
+        if let (Some((got_last, _)), Some((want_last, _))) = (got.last(), want.last()) {
+            let threshold = want_last - 2.0 * bound - want_last * 1e-4;
+            assert!(
+                *got_last >= threshold,
+                "{ctx}: kth score dropped too far got={got_last} want={want_last} bound={bound}"
+            );
+            let got_ids: HashSet<&str> = got.iter().map(|(_, id)| id.as_str()).collect();
+            let strict_cutoff = want_last + 2.0 * bound + want_last * 1e-4;
+            for (want_score, want_id) in &want {
+                if *want_score > strict_cutoff {
+                    assert!(
+                        got_ids.contains(want_id.as_str()),
+                        "{ctx}: missed high-scoring doc {want_id} ({want_score} > {strict_cutoff})"
+                    );
+                }
+            }
+        }
     }
 
-    fn write(path: &Path, rows: &Rows, memory_postings: usize) -> Result<Option<IndexStats>> {
-        let mut builder = IndexBuilder::new(path, "m", 7, 99, memory_postings)?;
+    fn write_with_format(
+        path: &Path,
+        rows: &Rows,
+        memory_postings: usize,
+        format: u32,
+    ) -> Result<Option<IndexStats>> {
+        let mut builder = IndexBuilder::new_with_format(path, "m", 7, 99, memory_postings, format)?;
         for (id, row) in rows {
             builder.count_row(id, "src", row.indices())?;
         }
@@ -1046,6 +1229,10 @@ mod tests {
             builder.end_pass()?;
         }
         builder.finish()
+    }
+
+    fn write(path: &Path, rows: &Rows, memory_postings: usize) -> Result<Option<IndexStats>> {
+        write_with_format(path, rows, memory_postings, FORMAT)
     }
 
     fn build(dir: &Path, rows: &Rows, memory_postings: usize) -> InvertedFile {
@@ -1095,10 +1282,12 @@ mod tests {
         let index = build(dir.path(), &data, 1000);
         let query = vector(&[(1, 1.0), (5, 0.5)]);
 
-        assert_eq!(
-            index.score_exact(&query, &[], 10).unwrap(),
-            vec![(2.5, "a".to_string()), (2.0, "b".to_string())]
-        );
+        let hits = index.score_exact(&query, &[], 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1, "a");
+        assert!((hits[0].0 - 2.5).abs() <= 0.02);
+        assert_eq!(hits[1].1, "b");
+        assert!((hits[1].0 - 2.0).abs() <= 0.02);
         assert_eq!(index.len(), 3);
         assert_eq!(index.meta().model, "m");
         assert_eq!(index.meta().source_id, "src");
@@ -1197,7 +1386,7 @@ mod tests {
 
         let hits = index.score_exact(&query, &[], 10).unwrap();
 
-        assert_eq!(hits, full_scan(&data, &query, 10));
+        assert_exact(&index, &data, &query, 10, "underflow");
         assert_eq!(hits.iter().filter(|(_, id)| id == "a").count(), 1);
     }
 
@@ -1472,6 +1661,101 @@ mod tests {
 
                 assert_eq!(back, values, "width {width} len {len}");
             }
+        }
+    }
+
+    #[test]
+    fn v3_format_is_readable_exact_and_compacts_to_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = rows(&[
+            ("a", &[(1, 2.0), (5, 1.0)]),
+            ("b", &[(5, 4.0), (9, 0.75)]),
+            ("c", &[(1, 0.5), (9, 3.0)]),
+        ]);
+        let v3_path = dir.path().join("legacy-v3.inv");
+        write_with_format(&v3_path, &data, 1000, FORMAT_V3).unwrap();
+        let v3 = InvertedFile::open(&v3_path).unwrap();
+        assert_eq!(v3.format, FORMAT_V3);
+        let query = vector(&[(1, 1.0), (5, 0.5), (9, 0.25)]);
+        assert_eq!(
+            v3.score_exact(&query, &[], 10).unwrap(),
+            full_scan(&data, &query, 10)
+        );
+
+        let compacted_path = dir.path().join("compacted-v4.inv");
+        compact_segments(&compacted_path, "m", "src", 8, 100, &[(&v3, &[])])
+            .unwrap()
+            .unwrap();
+        let v4 = InvertedFile::open(&compacted_path).unwrap();
+        assert_eq!(v4.format, FORMAT_V4);
+        assert_exact(&v4, &data, &query, 10, "v3 compacted to v4");
+    }
+
+    #[test]
+    fn v4_quantized_index_cuts_size_and_preserves_ranking() {
+        let mut rng = Lcg(0xA5A5_1234_9876_5432);
+        let dir = tempfile::tempdir().unwrap();
+        let data: Rows = (0..500usize)
+            .map(|i| {
+                let terms = 40 + (rng.next() % 40);
+                let vec = vector(
+                    &(0..terms)
+                        .map(|_| {
+                            let w = (rng.next() % 300 + 1) as f32 / 100.0;
+                            ((rng.next() % 300) as u32, w)
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                (format!("doc-{i:04}"), vec)
+            })
+            .collect();
+        let v3_path = dir.path().join("splade-v3.inv");
+        let v4_path = dir.path().join("splade-v4.inv");
+        let v3_stats = write_with_format(&v3_path, &data, 1_000_000, FORMAT_V3)
+            .unwrap()
+            .unwrap();
+        let v4_stats = write_with_format(&v4_path, &data, 1_000_000, FORMAT_V4)
+            .unwrap()
+            .unwrap();
+        assert!(
+            v4_stats.bytes * 22 < v3_stats.bytes * 10,
+            "expected >2.2x size reduction: v3={} v4={}",
+            v3_stats.bytes,
+            v4_stats.bytes
+        );
+
+        let v3 = InvertedFile::open(&v3_path).unwrap();
+        let v4 = InvertedFile::open(&v4_path).unwrap();
+        for _ in 0..20 {
+            let query = vector(
+                &(0..8)
+                    .map(|_| {
+                        (
+                            (rng.next() % 300) as u32,
+                            (rng.next() % 200 + 1) as f32 / 100.0,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let want = v3.score_exact(&query, &[], 10).unwrap();
+            let got = v4.score_exact(&query, &[], 10).unwrap();
+            let want_ids: HashSet<&str> = want.iter().map(|(_, id)| id.as_str()).collect();
+            let overlap = got
+                .iter()
+                .filter(|(_, id)| want_ids.contains(id.as_str()))
+                .count();
+            assert!(
+                overlap >= 9,
+                "expected >=9/10 top-10 overlap, got {overlap}"
+            );
+            let bound = quantization_error_bound(&v4, &query);
+            assert!(
+                (got[0].0 - want[0].0).abs() <= bound,
+                "top-1 score delta too large: got={:?} want={:?} bound={bound}",
+                got[0],
+                want[0]
+            );
+            assert_exact(&v4, &data, &query, 10, "v4 splade ranking");
         }
     }
 }

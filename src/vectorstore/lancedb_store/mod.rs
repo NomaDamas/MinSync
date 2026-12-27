@@ -23,6 +23,7 @@ use lancedb::DistanceType;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
+use tokio::sync::mpsc as async_mpsc;
 use worker::{run_worker, Command, Resp};
 
 const DEFAULT_DIMENSION: usize = 1536;
@@ -38,7 +39,7 @@ const SPARSE_VALUES_COLUMN: &str = "sparse_values";
 const DISTANCE_TYPE: DistanceType = DistanceType::Cosine;
 
 pub struct LanceDbStore {
-    tx: mpsc::Sender<Command>,
+    tx: async_mpsc::UnboundedSender<Command>,
     worker: Option<JoinHandle<()>>,
     dim: usize,
 }
@@ -77,7 +78,7 @@ impl LanceDbStore {
             .ok_or_else(|| MinSyncError::VectorStore("LanceDB path is not valid UTF-8".into()))?
             .to_string();
 
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
         let (init_tx, init_rx) = mpsc::channel();
         let worker =
             thread::spawn(move || run_worker(uri, dim, indexing, read_only, cmd_rx, init_tx));

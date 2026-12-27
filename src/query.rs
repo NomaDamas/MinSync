@@ -104,22 +104,82 @@ pub async fn query_with_retrievers(
     let multi = retrievers.count() > 1;
     let fetch_k = if multi { k.saturating_mul(4).max(k) } else { k };
 
-    let vector_hits = if retrievers.vector {
-        let query_vec = embedder.embed_query(text).await?;
-        Some(store.query(&query_vec, Some(&filter), fetch_k)?)
+    let sparse_encoder = if retrievers.sparse {
+        Some(validated_sparse_encoder(&index, encoder)?)
     } else {
         None
     };
-    let sparse_hits = if retrievers.sparse {
-        Some(sparse_hits(&index, encoder, store, text, &filter, fetch_k).await?)
-    } else {
-        None
-    };
-    let bm25_hits = if retrievers.bm25 {
-        Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k)?)
-    } else {
-        None
-    };
+
+    let (query_vec, query_sparse) = tokio::try_join!(
+        async {
+            if retrievers.vector {
+                Ok::<_, MinSyncError>(Some(embedder.embed_query(text).await?))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if let Some(sparse_enc) = sparse_encoder {
+                Ok::<_, MinSyncError>(Some((
+                    sparse_enc.id(),
+                    sparse_enc.encode_query(text).await?,
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+    )?;
+
+    let (vector_hits, sparse_hits, bm25_hits) =
+        if multi {
+            std::thread::scope(|scope| {
+                let v_handle = query_vec
+                    .as_deref()
+                    .map(|vec| scope.spawn(|| store.query(vec, Some(&filter), fetch_k)));
+                let s_handle = query_sparse.as_ref().map(|(model_id, vec)| {
+                    scope.spawn(|| store.query_sparse(model_id, vec, Some(&filter), fetch_k))
+                });
+                let b_res = if retrievers.bm25 {
+                    Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k))
+                } else {
+                    None
+                };
+                let v_hits = match v_handle {
+                    Some(h) => Some(h.join().map_err(|_| {
+                        MinSyncError::Other("vector query thread panicked".into())
+                    })??),
+                    None => None,
+                };
+                let s_hits = match s_handle {
+                    Some(h) => Some(h.join().map_err(|_| {
+                        MinSyncError::Other("sparse query thread panicked".into())
+                    })??),
+                    None => None,
+                };
+                let b_hits = match b_res {
+                    Some(res) => Some(res?),
+                    None => None,
+                };
+                Ok::<_, MinSyncError>((v_hits, s_hits, b_hits))
+            })?
+        } else {
+            let v_hits = match query_vec.as_deref() {
+                Some(vec) => Some(store.query(vec, Some(&filter), fetch_k)?),
+                None => None,
+            };
+            let s_hits = match query_sparse.as_ref() {
+                Some((model_id, vec)) => {
+                    Some(store.query_sparse(model_id, vec, Some(&filter), fetch_k)?)
+                }
+                None => None,
+            };
+            let b_hits = if retrievers.bm25 {
+                Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k)?)
+            } else {
+                None
+            };
+            (v_hits, s_hits, b_hits)
+        };
 
     let hits: Vec<FusedHit> = if multi {
         fuse_rankings(vector_hits, sparse_hits, bm25_hits, k)
@@ -227,14 +287,10 @@ impl IndexedBy {
     }
 }
 
-async fn sparse_hits(
+fn validated_sparse_encoder<'a>(
     index: &IndexedBy,
-    encoder: Option<&dyn SparseEncoder>,
-    store: &dyn VectorStore,
-    text: &str,
-    filter: &Filter,
-    k: usize,
-) -> Result<Vec<QueryHit>> {
+    encoder: Option<&'a dyn SparseEncoder>,
+) -> Result<&'a dyn SparseEncoder> {
     let encoder = encoder.ok_or_else(|| {
         MinSyncError::Config(
             "sparse search needs a sparse encoder, but none is configured (`sparse.id = \"none\"`); \
@@ -247,21 +303,15 @@ async fn sparse_hits(
         IndexedBy::FirstSync { .. } => Some(encoder.id()),
     };
     match indexed {
-        Some(indexed) if indexed == encoder.id() => {}
-        Some(indexed) => {
-            return Err(MinSyncError::SparseNotReady(format!(
-                "the index was encoded with `{indexed}`, the configured model is `{}`",
-                encoder.id()
-            )))
-        }
-        None => {
-            return Err(MinSyncError::SparseNotReady(
-                "no sparse vectors have been built for this index".to_string(),
-            ))
-        }
+        Some(indexed) if indexed == encoder.id() => Ok(encoder),
+        Some(indexed) => Err(MinSyncError::SparseNotReady(format!(
+            "the index was encoded with `{indexed}`, the configured model is `{}`",
+            encoder.id()
+        ))),
+        None => Err(MinSyncError::SparseNotReady(
+            "no sparse vectors have been built for this index".to_string(),
+        )),
     }
-    let vector = encoder.encode_query(text).await?;
-    store.query_sparse(encoder.id(), &vector, Some(filter), k)
 }
 
 struct FusedHit {

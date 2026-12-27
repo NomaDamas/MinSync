@@ -533,6 +533,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -861,6 +862,7 @@ dependencies = [
  "candle-core",
  "candle-metal-kernels",
  "half",
+ "intel-mkl-src",
  "libc",
  "num-traits",
  "objc2-metal",
@@ -3418,15 +3420,16 @@ dependencies = [
 
 [[package]]
 name = "inl-ane"
-version = "0.1.2"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a314a889fd872dab418ce2816a15394f870fa6e701e9defa78cde4d9d611a10a"
+checksum = "b8c762a28b7ec4be1b28d480e864ff1a05ca6cc6c075c13bf19ae6347d7a6169"
 dependencies = [
  "async-trait",
  "half",
  "hex",
  "inl-core",
  "inl-sparse",
+ "inl-vision",
  "memmap2",
  "objc2",
  "objc2-core-ml",
@@ -3442,9 +3445,9 @@ dependencies = [
 
 [[package]]
 name = "inl-core"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "951097353e65ab36ec2774ba846b0c25094ce5e0f81a715e5ddbd21cf4084b20"
+checksum = "e669eef7e08efbdfd05048e317397288d7c1b5f720d8f95e702c1f2aebd5df44"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -3462,9 +3465,9 @@ dependencies = [
 
 [[package]]
 name = "inl-late"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "649882f779c2c6495d2b407622bf56587f202994f37c5b0a03ff3fd56dedb00a"
+checksum = "2e9799569b62cf40cd63507df4ae3ab2df2093a113d38ef466d8723f028ef1c6"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -3482,15 +3485,18 @@ dependencies = [
 
 [[package]]
 name = "inl-ort"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c9a7279cdfb0a8ab16cb29eda4a24edfa9d078e245560f95cfe3fb850fe70ce"
+checksum = "4a92a65fdfc23bf12c8da5f57168a8e47030b20e7b977b7bdb1e3241cf393502"
 dependencies = [
  "async-trait",
  "inl-core",
  "inl-sparse",
+ "inl-vision",
  "ort",
+ "parking_lot 0.12.5",
  "serde_json",
+ "sha2 0.10.9",
  "tokenizers",
  "tokio",
  "tracing",
@@ -3498,9 +3504,9 @@ dependencies = [
 
 [[package]]
 name = "inl-server"
-version = "0.4.2"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7036df36f74371f132b9a30cdc4c8b8ecd5928e45b699b002cd5619f5f91e2a"
+checksum = "18020eaf325d8de0bcb11d12b53bae7ea6a8594d694b69d741ea42c7361e0ab8"
 dependencies = [
  "async-trait",
  "axum",
@@ -3511,6 +3517,7 @@ dependencies = [
  "inl-late",
  "inl-ort",
  "inl-sparse",
+ "inl-stt",
  "inl-text",
  "inl-vision",
  "reqwest 0.12.28",
@@ -3523,9 +3530,9 @@ dependencies = [
 
 [[package]]
 name = "inl-sparse"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8d796e27c63c4b33a7594a54a2ae0dd49e6db5e94a51d7d56c30b6ea410e3d8"
+checksum = "218c262fed35a4a90cb429e739116cd3f383a529e6955acc1d8e49d22daa2ac6"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -3539,10 +3546,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "inl-text"
-version = "0.1.1"
+name = "inl-stt"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edfd45aeb2353aab24efce0e6ca8378008189b2b38cf298dbadc74846c062fde"
+checksum = "8e5ee4212e93986c4e21c9af5fd0a91d35e3b0f7117e87bc69c9cf53ccf2b764"
+dependencies = [
+ "async-trait",
+ "candle-core",
+ "candle-nn",
+ "half",
+ "inl-core",
+ "ort",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "inl-text"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc69bdb0f715cc8be4e64119edbe2230247ba2e5ebdb797d5dff476c75a84c66"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -3559,9 +3587,9 @@ dependencies = [
 
 [[package]]
 name = "inl-vision"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f484b7c5cae8f68a599f85452c2a4c873611d24623b25f2287de72224c2aed8"
+checksum = "da064a526fd147a7dba01f16f14cbfb93520138854d40d5ddaabcba6981162b7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3570,6 +3598,7 @@ dependencies = [
  "image",
  "inl-core",
  "inl-text",
+ "parking_lot 0.12.5",
  "rustfft",
  "serde",
  "serde_json",
@@ -5057,7 +5086,7 @@ dependencies = [
 
 [[package]]
 name = "minsync"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5105,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "minsync-node"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "inl-text",
  "minsync",
@@ -5177,6 +5206,23 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin",
+ "version_check",
 ]
 
 [[package]]
@@ -5786,6 +5832,7 @@ version = "2.0.0-rc.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7de3af33d24a745ffb8fab904b13478438d1cd52868e6f17735ef6e1f8bf133"
 dependencies = [
+ "half",
  "ndarray 0.17.2",
  "ort-sys",
  "smallvec",
@@ -7258,6 +7305,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spm_precompiled"

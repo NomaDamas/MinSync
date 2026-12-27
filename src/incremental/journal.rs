@@ -359,8 +359,21 @@ impl Load {
     }
 }
 
+pub const DEFAULT_SYNC_EVERY: usize = 64;
+
 pub struct Journal {
     file: File,
+    unsynced: usize,
+    sync_every: usize,
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if self.unsynced > 0 {
+            let _ = self.file.sync_data();
+            self.unsynced = 0;
+        }
+    }
 }
 
 impl Journal {
@@ -373,7 +386,19 @@ impl Journal {
         }
         atomic_write(path, content.as_bytes())?;
         let file = OpenOptions::new().append(true).open(path)?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            unsynced: 0,
+            sync_every: DEFAULT_SYNC_EVERY,
+        })
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
+        if self.unsynced > 0 {
+            self.file.sync_data()?;
+            self.unsynced = 0;
+        }
+        Ok(())
     }
 
     pub fn append(&mut self, records: &[Record]) -> Result<()> {
@@ -392,7 +417,10 @@ impl Journal {
             buffer.push('\n');
         }
         self.file.write_all(buffer.as_bytes())?;
-        self.file.sync_data()?;
+        self.unsynced += records.len();
+        if self.unsynced >= self.sync_every {
+            self.sync()?;
+        }
         Ok(())
     }
 
