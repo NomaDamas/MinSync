@@ -11,8 +11,8 @@ use super::index::{
 use super::schema::{
     add_sparse_batch, batch_to_documents, batch_to_fts_hits, batch_to_hash_embeddings,
     batch_to_hash_sparse, batch_to_query_hits, batch_to_scored_hits, batch_to_sparse_targets,
-    batch_to_stored_chunks, bm25_tokens_field, bm25_tokens_to_batch, chunks_to_batch,
-    count_sparse_batch, dedupe_chunks, dedupe_documents, docs_to_batch,
+    batch_to_stored_chunks, batch_to_stored_embeddings, bm25_tokens_field, bm25_tokens_to_batch,
+    chunks_to_batch, count_sparse_batch, dedupe_chunks, dedupe_documents, docs_to_batch,
     missing_compression_metadata_updates, schema, score_sparse_batch, sparse_fields,
     sparse_rows_to_batch, string_col, updates_to_batch, validate_schema, validate_vector,
 };
@@ -29,7 +29,9 @@ use crate::error::{MinSyncError, Result};
 use crate::sparse::inverted::{IndexBuilder, InvertedFile};
 use crate::sparse::{SparseVector, TopK};
 use crate::types::IndexState;
-use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk};
+use crate::vectorstore::{
+    Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk, StoredEmbedding,
+};
 use arrow_array::{Array, RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::Schema;
 use futures::TryStreamExt;
@@ -523,6 +525,28 @@ impl LanceDbInner {
         self.scan_documents(None).await
     }
 
+    pub(super) async fn embeddings(&self) -> Result<Vec<StoredEmbedding>> {
+        let batches: Vec<RecordBatch> = self
+            .table
+            .query()
+            .select(Select::Columns(vec![
+                "id".to_string(),
+                "path".to_string(),
+                "content_hash".to_string(),
+                VECTOR_COLUMN.to_string(),
+            ]))
+            .execute()
+            .await
+            .map_err(to_store_error)?
+            .try_collect()
+            .await
+            .map_err(to_store_error)?;
+        let mut rows = Vec::new();
+        for batch in batches {
+            rows.extend(batch_to_stored_embeddings(&batch)?);
+        }
+        Ok(rows)
+    }
     pub(super) async fn scan_chunks(
         &self,
         after: Option<String>,
