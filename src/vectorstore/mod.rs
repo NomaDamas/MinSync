@@ -20,6 +20,14 @@ pub struct Document {
     pub seen_token: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredEmbedding {
+    pub id: String,
+    pub path: String,
+    pub content_hash: String,
+    pub embedding: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentUpdate {
     pub id: String,
@@ -102,6 +110,18 @@ pub trait VectorStore: Send + Sync {
     }
     fn documents(&self) -> Result<Vec<Document>> {
         Ok(Vec::new())
+    }
+    fn embeddings(&self) -> Result<Vec<StoredEmbedding>> {
+        Ok(self
+            .documents()?
+            .into_iter()
+            .map(|doc| StoredEmbedding {
+                id: doc.id,
+                path: doc.path,
+                content_hash: doc.content_hash,
+                embedding: doc.embedding,
+            })
+            .collect())
     }
     fn scan_chunks(&self, after: Option<&str>, limit: usize) -> Result<Vec<StoredChunk>>;
     fn existing_ids(&self, ids: &[String]) -> Result<std::collections::HashSet<String>> {

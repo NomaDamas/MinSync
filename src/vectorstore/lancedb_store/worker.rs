@@ -3,7 +3,9 @@ use super::{to_store_error, IndexingConfig};
 use crate::error::Result;
 use crate::sparse::SparseVector;
 use crate::types::IndexState;
-use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk};
+use crate::vectorstore::{
+    Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk, StoredEmbedding,
+};
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc};
 use tokio::sync::{mpsc as async_mpsc, RwLock};
@@ -16,6 +18,7 @@ pub(super) enum Command {
     Fetch(Vec<String>, Resp<Vec<Document>>),
     FetchEmbeddingsByContentHash(Vec<String>, Resp<HashMap<String, Vec<f32>>>),
     Documents(Resp<Vec<Document>>),
+    Embeddings(Resp<Vec<StoredEmbedding>>),
     ScanChunks(Option<String>, usize, Resp<Vec<StoredChunk>>),
     ExistingIds(Vec<String>, Resp<std::collections::HashSet<String>>),
     InsertNew(Vec<Document>, Resp<()>),
@@ -163,6 +166,10 @@ pub(super) fn run_worker(
                 Command::Documents(resp) => {
                     let guard = inner.read().await;
                     send_response(resp, guard.documents().await);
+                }
+                Command::Embeddings(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.embeddings().await);
                 }
                 Command::ScanChunks(after, limit, resp) => {
                     let guard = inner.read().await;
