@@ -120,66 +120,66 @@ pub async fn query_with_retrievers(
         },
         async {
             if let Some(sparse_enc) = sparse_encoder {
-                Ok::<_, MinSyncError>(Some((sparse_enc.id(), sparse_enc.encode_query(text).await?)))
+                Ok::<_, MinSyncError>(Some((
+                    sparse_enc.id(),
+                    sparse_enc.encode_query(text).await?,
+                )))
             } else {
                 Ok(None)
             }
         }
     )?;
 
-    let (vector_hits, sparse_hits, bm25_hits) = if multi {
-        std::thread::scope(|scope| {
-            let v_handle = query_vec
-                .as_deref()
-                .map(|vec| scope.spawn(|| store.query(vec, Some(&filter), fetch_k)));
-            let s_handle = query_sparse
-                .as_ref()
-                .map(|(model_id, vec)| {
+    let (vector_hits, sparse_hits, bm25_hits) =
+        if multi {
+            std::thread::scope(|scope| {
+                let v_handle = query_vec
+                    .as_deref()
+                    .map(|vec| scope.spawn(|| store.query(vec, Some(&filter), fetch_k)));
+                let s_handle = query_sparse.as_ref().map(|(model_id, vec)| {
                     scope.spawn(|| store.query_sparse(model_id, vec, Some(&filter), fetch_k))
                 });
-            let b_res = if retrievers.bm25 {
-                Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k))
+                let b_res = if retrievers.bm25 {
+                    Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k))
+                } else {
+                    None
+                };
+                let v_hits = match v_handle {
+                    Some(h) => Some(h.join().map_err(|_| {
+                        MinSyncError::Other("vector query thread panicked".into())
+                    })??),
+                    None => None,
+                };
+                let s_hits = match s_handle {
+                    Some(h) => Some(h.join().map_err(|_| {
+                        MinSyncError::Other("sparse query thread panicked".into())
+                    })??),
+                    None => None,
+                };
+                let b_hits = match b_res {
+                    Some(res) => Some(res?),
+                    None => None,
+                };
+                Ok::<_, MinSyncError>((v_hits, s_hits, b_hits))
+            })?
+        } else {
+            let v_hits = match query_vec.as_deref() {
+                Some(vec) => Some(store.query(vec, Some(&filter), fetch_k)?),
+                None => None,
+            };
+            let s_hits = match query_sparse.as_ref() {
+                Some((model_id, vec)) => {
+                    Some(store.query_sparse(model_id, vec, Some(&filter), fetch_k)?)
+                }
+                None => None,
+            };
+            let b_hits = if retrievers.bm25 {
+                Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k)?)
             } else {
                 None
             };
-            let v_hits = match v_handle {
-                Some(h) => Some(
-                    h.join()
-                        .map_err(|_| MinSyncError::Other("vector query thread panicked".into()))??,
-                ),
-                None => None,
-            };
-            let s_hits = match s_handle {
-                Some(h) => Some(
-                    h.join()
-                        .map_err(|_| MinSyncError::Other("sparse query thread panicked".into()))??,
-                ),
-                None => None,
-            };
-            let b_hits = match b_res {
-                Some(res) => Some(res?),
-                None => None,
-            };
-            Ok::<_, MinSyncError>((v_hits, s_hits, b_hits))
-        })?
-    } else {
-        let v_hits = match query_vec.as_deref() {
-            Some(vec) => Some(store.query(vec, Some(&filter), fetch_k)?),
-            None => None,
+            (v_hits, s_hits, b_hits)
         };
-        let s_hits = match query_sparse.as_ref() {
-            Some((model_id, vec)) => {
-                Some(store.query_sparse(model_id, vec, Some(&filter), fetch_k)?)
-            }
-            None => None,
-        };
-        let b_hits = if retrievers.bm25 {
-            Some(store.query_bm25(text, bm25_lang, Some(&filter), fetch_k)?)
-        } else {
-            None
-        };
-        (v_hits, s_hits, b_hits)
-    };
 
     let hits: Vec<FusedHit> = if multi {
         fuse_rankings(vector_hits, sparse_hits, bm25_hits, k)

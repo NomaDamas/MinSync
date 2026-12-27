@@ -65,8 +65,7 @@ fn assert_ranked_close(got: &[(String, f32)], want: &[(String, f32)], ctx: &str)
         .map(|(id, score)| (id.as_str(), *score))
         .collect();
     for pair in got.windows(2) {
-        let ordered =
-            pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 <= pair[1].0);
+        let ordered = pair[0].1 > pair[1].1 || (pair[0].1 == pair[1].1 && pair[0].0 <= pair[1].0);
         assert!(ordered, "{ctx}: not sorted: {pair:?}");
     }
     let max_score = want.first().map_or(0.0, |(_, s)| *s).max(1.0);
@@ -142,14 +141,21 @@ fn an_indexed_query_returns_exactly_what_the_scan_returns() {
         for k in [1, 5, 50, 1000] {
             let via_index = store.query_sparse("m", &query, None, k).expect("indexed");
             let via_scan = scan.query_sparse("m", &query, None, k).expect("scan");
-            assert_ranked_close(&ranked(&via_index), &ranked(&via_scan), &format!("k {k} {query:?}"));
+            assert_ranked_close(
+                &ranked(&via_index),
+                &ranked(&via_scan),
+                &format!("k {k} {query:?}"),
+            );
             let want_paths: std::collections::HashMap<&str, &str> = via_scan
                 .iter()
                 .map(|h| (h.doc_id.as_str(), h.path.as_str()))
                 .collect();
             for h in &via_index {
                 if let Some(&want_path) = want_paths.get(h.doc_id.as_str()) {
-                    assert_eq!(h.path, want_path, "metadata comes from the table either way");
+                    assert_eq!(
+                        h.path, want_path,
+                        "metadata comes from the table either way"
+                    );
                 }
             }
         }

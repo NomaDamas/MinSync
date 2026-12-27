@@ -516,8 +516,13 @@ impl IndexBuilder {
         let mut gaps = [0u32; BLOCK];
         for window in self.start.windows(2) {
             let list = &mut self.flat[window[0]..window[1]];
-            let entry =
-                encode_posting_list_with_format(list, &mut gaps, self.written, &mut chunk, self.format)?;
+            let entry = encode_posting_list_with_format(
+                list,
+                &mut gaps,
+                self.written,
+                &mut chunk,
+                self.format,
+            )?;
             self.directory.push(entry);
             if chunk.len() >= 64 << 10 {
                 out.write_all(&chunk)?;
@@ -763,7 +768,10 @@ fn for_each_posting(
         let (width, raw_f32) = if format == FORMAT_V3 {
             (header as u32, true)
         } else {
-            ((header & !BLOCK_F32_FLAG) as u32, (header & BLOCK_F32_FLAG) != 0)
+            (
+                (header & !BLOCK_F32_FLAG) as u32,
+                (header & BLOCK_F32_FLAG) != 0,
+            )
         };
         if width > 32 {
             return Err(corrupt(format!("a block has a gap width of {width} bits")));
@@ -1076,16 +1084,17 @@ impl InvertedFile {
                 self.format,
                 list.max_weight,
                 |slot, d_weight| {
-                let idx = slot as usize;
-                if dead_mask.as_ref().is_some_and(|mask| mask[idx]) {
-                    return;
-                }
-                if !seen[idx] {
-                    seen[idx] = true;
-                    touched.push(slot);
-                }
-                scores[idx] += q_weight * d_weight;
-            })?;
+                    let idx = slot as usize;
+                    if dead_mask.as_ref().is_some_and(|mask| mask[idx]) {
+                        return;
+                    }
+                    if !seen[idx] {
+                        seen[idx] = true;
+                        touched.push(slot);
+                    }
+                    scores[idx] += q_weight * d_weight;
+                },
+            )?;
         }
         let mut hits: Vec<(f32, u32)> = touched
             .into_iter()
@@ -1168,8 +1177,8 @@ mod tests {
         let row_map: HashMap<&str, &SparseVector> =
             rows.iter().map(|(id, vec)| (id.as_str(), vec)).collect();
         for pair in got.windows(2) {
-            let ordered = pair[0].0 > pair[1].0
-                || (pair[0].0 == pair[1].0 && pair[0].1 <= pair[1].1);
+            let ordered =
+                pair[0].0 > pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 <= pair[1].1);
             assert!(ordered, "{ctx}: not sorted: {pair:?}");
         }
         for (got_score, got_id) in &got {
@@ -1720,7 +1729,12 @@ mod tests {
         for _ in 0..20 {
             let query = vector(
                 &(0..8)
-                    .map(|_| ((rng.next() % 300) as u32, (rng.next() % 200 + 1) as f32 / 100.0))
+                    .map(|_| {
+                        (
+                            (rng.next() % 300) as u32,
+                            (rng.next() % 200 + 1) as f32 / 100.0,
+                        )
+                    })
                     .collect::<Vec<_>>(),
             );
             let want = v3.score_exact(&query, &[], 10).unwrap();
@@ -1730,7 +1744,10 @@ mod tests {
                 .iter()
                 .filter(|(_, id)| want_ids.contains(id.as_str()))
                 .count();
-            assert!(overlap >= 9, "expected >=9/10 top-10 overlap, got {overlap}");
+            assert!(
+                overlap >= 9,
+                "expected >=9/10 top-10 overlap, got {overlap}"
+            );
             let bound = quantization_error_bound(&v4, &query);
             assert!(
                 (got[0].0 - want[0].0).abs() <= bound,
