@@ -8,6 +8,7 @@ pub use inl_server::{
     default_state_dir, idle_timeout_from_seconds, loopback_client, parse_loopback_host, probe,
     start, start_multimodal, start_sparse, EngineKind, Health, ServeOptions, Started,
     DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_INPUTS, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS, DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS,
 };
 
 pub fn instance_key(settings: &EmbedderConfig) -> Result<String> {

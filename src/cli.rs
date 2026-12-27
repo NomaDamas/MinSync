@@ -280,6 +280,10 @@ pub enum Commands {
         /// frees the model. The default, 0, serves until stopped.
         #[arg(long, default_value_t = crate::serve::DEFAULT_IDLE_TIMEOUT_SECONDS)]
         idle_timeout: u64,
+        #[arg(long, default_value_t = crate::serve::DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS)]
+        model_idle_timeout: u64,
+        #[arg(long, default_value_t = crate::serve::DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS)]
+        media_idle_timeout: u64,
         /// Most inputs accepted in one request (larger requests get 413).
         #[arg(long, default_value_t = crate::serve::DEFAULT_MAX_INPUTS)]
         max_inputs: usize,
@@ -359,6 +363,25 @@ mod tests {
             crate::serve::idle_timeout_from_seconds(idle_timeout),
             Some(std::time::Duration::from_secs(90))
         );
+        let cli = Cli::try_parse_from([
+            "minsync",
+            "serve",
+            "--model-idle-timeout",
+            "120",
+            "--media-idle-timeout",
+            "60",
+        ])
+        .unwrap();
+        let Commands::Serve {
+            model_idle_timeout,
+            media_idle_timeout,
+            ..
+        } = cli.command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(model_idle_timeout, 120);
+        assert_eq!(media_idle_timeout, 60);
     }
 
     #[test]
