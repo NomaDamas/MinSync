@@ -1,7 +1,7 @@
 use super::journal::FORMAT_VERSION;
 use super::plan::SourceItem;
 use super::snapshot::SNAPSHOT_FORMAT;
-use super::stage::{FailOptions, OutputClaim, StageRun, StageSpec, VerifyMode};
+use super::stage::{CommitRequest, FailOptions, StageRun, StageSpec, VerifyMode};
 use super::view;
 use crate::error::{MinSyncError, Result};
 use serde::Deserialize;
@@ -34,24 +34,6 @@ struct OpenRequest {
     retry_fingerprint: Option<String>,
     #[serde(default)]
     retry_failed: bool,
-}
-
-#[derive(Deserialize)]
-struct OutputRequest {
-    path: String,
-    #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
-    digest: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct CommitRequest {
-    key: String,
-    version: String,
-    #[serde(default)]
-    fingerprint: Option<String>,
-    output: OutputRequest,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +75,7 @@ enum Request {
     Plan(OpenRequest),
     Inspect(InspectRequest),
     Commit(CommitRequest),
+    CommitMany { items: Vec<CommitRequest> },
     Fail(FailRequest),
     Skip(SkipRequest),
     Delete { key: String },
@@ -101,7 +84,7 @@ enum Request {
 
 pub const PROTOCOL_VERSION: u32 = 2;
 
-pub const FEATURES: [&str; 7] = [
+pub const FEATURES: [&str; 8] = [
     "retry_fingerprint",
     "retry_failed",
     "deferred_failure",
@@ -109,6 +92,7 @@ pub const FEATURES: [&str; 7] = [
     "deliberate_skip",
     "plan",
     "inspect",
+    "commit_many",
 ];
 
 fn error_code(error: &MinSyncError) -> &'static str {
@@ -161,6 +145,7 @@ impl Request {
             Request::Plan(_) => "plan",
             Request::Inspect(_) => "inspect",
             Request::Commit(_) => "commit",
+            Request::CommitMany { .. } => "commit_many",
             Request::Fail(_) => "fail",
             Request::Skip(_) => "skip",
             Request::Delete { .. } => "delete",
@@ -301,17 +286,18 @@ fn inspect_run(state_dir: &Path, request: InspectRequest) -> Result<Value> {
 fn handle(run: &mut StageRun, request: Request) -> Value {
     let op = request.op();
     match request {
+        Request::CommitMany { items } => match run.commit_many(&items) {
+            Ok(outputs) => {
+                json!({"ok": true, "op": op, "outputs":outputs.into_iter().map(|out| json!({"path":out.path,"size":out.size,"digest":out.digest})).collect::<Vec<_>>() })
+            }
+            Err(error) => refusal(op, &error),
+        },
         Request::Commit(commit) => {
-            let claim = OutputClaim {
-                path: commit.output.path,
-                size: commit.output.size,
-                digest: commit.output.digest,
-            };
             match run.commit(
                 &commit.key,
                 &commit.version,
                 commit.fingerprint.as_deref(),
-                &claim,
+                &commit.output,
             ) {
                 Ok(recorded) => json!({
                     "ok": true,
@@ -534,6 +520,48 @@ mod tests {
     fn error_code(response: &Value) -> &str {
         assert_eq!(response["ok"], false, "{response}");
         response["error"]["code"].as_str().expect("error code")
+    }
+
+    #[test]
+    fn interrupted_batch_resumes_only_the_committed_prefix() {
+        let env = env();
+        let open = open_request(&env, &[("a", "1"), ("b", "1"), ("c", "1")]);
+        let batch = json!({"op":"commit_many","items":[commit_request("a","1","a.md"),commit_request("b","1","b.md"),commit_request("c","1","c.md")]});
+        write_output(&env, "a.md", "alpha");
+        write_output(&env, "c.md", "gamma");
+        let (responses, code) = session(&env, &[open.clone(), batch.clone()]);
+        assert_eq!(code, 1);
+        assert_eq!(error_code(&responses[1]), "output_missing");
+        write_output(&env, "b.md", "beta");
+        let (responses, code) = session(&env, &[open, batch, json!({"op":"finish"})]);
+        assert_eq!(code, 0);
+        assert_eq!(responses[0]["counts"]["resumed"], 1);
+        assert_eq!(responses[1]["outputs"][0]["path"], "a.md");
+        assert_eq!(responses[1]["outputs"][1]["size"], 4);
+        assert_eq!(responses[1]["outputs"][2]["path"], "c.md");
+        assert_eq!(responses[2]["committed"], 3);
+    }
+
+    #[test]
+    fn batches_enforce_limits_and_sequential_output_ownership() {
+        let env = env();
+        write_output(&env, "a.md", "alpha");
+        let item = commit_request("a", "1", "a.md");
+        let (responses, code) = session(
+            &env,
+            &[
+                open_request(&env, &[("a", "1"), ("b", "1")]),
+                json!({"op":"commit_many","items":[]}),
+                json!({"op":"commit_many","items":vec![item.clone();9]}),
+                json!({"op":"commit_many","items":[item,commit_request("b","1","a.md")]}),
+                json!({"op":"finish"}),
+            ],
+        );
+        assert_eq!(code, 0);
+        assert_eq!(error_code(&responses[1]), "invalid_request");
+        assert_eq!(error_code(&responses[2]), "invalid_request");
+        assert_eq!(error_code(&responses[3]), "output_conflict");
+        assert_eq!(responses[4]["committed"], 1);
     }
 
     #[test]
@@ -804,6 +832,7 @@ mod tests {
                 "deliberate_skip",
                 "plan",
                 "inspect",
+                "commit_many",
             ])
         );
         assert!(!env.state.exists(), "probing creates no state directory");
