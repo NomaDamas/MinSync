@@ -1,10 +1,11 @@
 use clap::Parser;
-use minsync::cli::Cli;
+use minsync::cli::{Cli, OutputFormat};
 use minsync::hardware::Hardware;
 use std::process;
 
 fn main() {
     let cli = Cli::parse();
+    let json_output = matches!(cli.format, OutputFormat::Json);
 
     let level = if cli.verbose {
         "debug"
@@ -43,6 +44,11 @@ fn main() {
     match runtime.block_on(minsync::commands::run(cli, root, minsync_dir)) {
         Ok(code) => process::exit(code),
         Err(error) => {
+            if json_output {
+                if let Some(value) = minsync::commands::json_error(&error) {
+                    println!("{value}");
+                }
+            }
             eprintln!("Error: {error}");
             process::exit(error.exit_code());
         }
