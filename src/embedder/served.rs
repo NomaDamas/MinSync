@@ -1,13 +1,3 @@
-//! `native:` embedder that uses a running `minsync serve` for the same
-//! model instance when there is one, and the in-process engine otherwise.
-//!
-//! The server is found through its discovery files (see [`crate::serve`])
-//! once per process, on the first embedding call. Prefixes are applied here
-//! and inputs are sent with `truncate: true`, matching the in-process
-//! engine, which truncates at `max_length`. A server that is gone (refused
-//! connection, 503 while shutting down) is dropped for the rest of the run
-//! and the in-process engine takes over; any other error is reported.
-
 use crate::embedder::Embedder;
 use crate::error::{MinSyncError, Result};
 use async_trait::async_trait;
@@ -16,8 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
-/// Environment switch: `MINSYNC_SERVER=off` (or `0`/`false`) always embeds
-/// in-process.
 pub const SERVER_ENV: &str = "MINSYNC_SERVER";
 
 pub fn server_disabled() -> bool {
@@ -37,6 +25,11 @@ pub struct ServedEmbedder {
     passage_prefix: Option<String>,
     batch_size: usize,
     timeout: Duration,
+    model: String,
+    max_length: usize,
+    device: Option<String>,
+    dtype: Option<String>,
+    serve_root: PathBuf,
     remote: OnceCell<Option<Remote>>,
     gone: AtomicBool,
 }
@@ -47,9 +40,7 @@ struct Remote {
     client: reqwest::Client,
 }
 
-/// Why a request to the server did not produce vectors.
 enum RemoteError {
-    /// The server is not there any more; embed in-process instead.
     Gone(String),
     Failed(MinSyncError),
 }
@@ -72,21 +63,42 @@ impl ServedEmbedder {
             passage_prefix,
             batch_size: batch_size.max(1),
             timeout,
+            model: String::new(),
+            max_length: 0,
+            device: None,
+            dtype: None,
+            serve_root: crate::serve::serve_root(),
             remote: OnceCell::new(),
             gone: AtomicBool::new(false),
         }
     }
 
-    /// In-process engine for `settings`, preferring a running server.
+    pub fn with_target(
+        mut self,
+        model: String,
+        max_length: usize,
+        device: Option<String>,
+        dtype: Option<String>,
+    ) -> Self {
+        self.model = model;
+        self.max_length = max_length;
+        self.device = device;
+        self.dtype = dtype;
+        self
+    }
+
+    pub fn with_serve_root(mut self, serve_root: PathBuf) -> Self {
+        self.serve_root = serve_root;
+        self
+    }
+
     pub fn from_config(settings: &crate::config::EmbedderConfig) -> Result<Self> {
         let local = super::native::NativeEmbedder::from_config(settings)?;
         let instance = crate::serve::instance_key(settings)?;
-        // A request may span several forward passes, each bounded by the
-        // server's own deadline; this only guards against a dead socket.
         let pass = settings
             .per_batch_timeout_seconds
             .unwrap_or(settings.timeout_seconds)
-            .max(super::native::CPU_BATCH_TIMEOUT.as_secs());
+            .max(inl_core::device::CPU_BATCH_TIMEOUT.as_secs());
         Ok(Self::new(
             Box::new(local),
             crate::serve::default_state_dir(&instance),
@@ -95,6 +107,14 @@ impl ServedEmbedder {
             settings.passage_prefix.clone(),
             settings.batch_size,
             Duration::from_secs(pass),
+        )
+        .with_target(
+            super::native::parse_native_model_id(&settings.id)?.to_string(),
+            settings
+                .max_length
+                .unwrap_or(super::native::DEFAULT_MAX_LENGTH),
+            settings.device.clone(),
+            settings.dtype.clone(),
         ))
     }
 
@@ -104,12 +124,11 @@ impl ServedEmbedder {
         }
         self.remote
             .get_or_init(|| async {
-                let health = crate::serve::probe(&self.state_dir, &self.instance).await?;
-                let client = reqwest::Client::builder()
-                    .timeout(self.timeout)
-                    .no_proxy()
-                    .build()
-                    .ok()?;
+                let health = match crate::serve::probe(&self.state_dir, &self.instance).await {
+                    Some(health) => health,
+                    None => self.adopted_health().await?,
+                };
+                let client = crate::serve::loopback_client(self.timeout)?;
                 tracing::info!(url = %health.url, pid = health.pid, "using running minsync serve");
                 Some(Remote {
                     url: health.url,
@@ -121,8 +140,22 @@ impl ServedEmbedder {
             .as_ref()
     }
 
-    /// Embed `inputs` (already prefixed) through the server, or `None` when
-    /// there is no usable server.
+    async fn adopted_health(&self) -> Option<crate::serve::Health> {
+        if self.model.is_empty() {
+            return None;
+        }
+        crate::serve::find_adoptable(
+            &self.serve_root,
+            &self.model,
+            crate::serve::EngineKind::Dense,
+            self.max_length,
+            self.device.as_deref(),
+            self.dtype.as_deref(),
+        )
+        .await
+        .map(|found| found.health)
+    }
+
     async fn embed_remote(&self, inputs: Vec<String>) -> Option<Result<Vec<Vec<f32>>>> {
         let remote = self.remote().await?;
         let mut vectors = Vec::with_capacity(inputs.len());
@@ -157,8 +190,6 @@ async fn send(
                     "minsync serve request timed out: {error}"
                 )))
             } else if error.is_connect() || error.is_request() {
-                // No response at all: refused, or reset because the server
-                // exited (idle or SIGTERM) while the request was on the wire.
                 RemoteError::Gone(error.to_string())
             } else {
                 RemoteError::Failed(MinSyncError::Embedding(format!(
@@ -258,7 +289,6 @@ mod tests {
 
     const INSTANCE: &str = "Fake-Model-abc";
 
-    /// Stands in for the in-process engine: `[-1, len]` per text.
     #[derive(Clone, Default)]
     struct Local {
         calls: Arc<AtomicUsize>,
@@ -288,7 +318,6 @@ mod tests {
         }
     }
 
-    /// TEI `/embed`: `[1, len]` per input.
     struct Tei;
 
     impl Respond for Tei {
@@ -311,12 +340,11 @@ mod tests {
             "device": "cpu", "attention": "eager", "max_length": 2048,
             "max_inputs": max_inputs, "instance": instance, "pid": 1,
             "host": addr.ip().to_string(), "port": addr.port(),
-            "url": format!("http://{addr}"), "version": "test",
+            "url": format!("http://{addr}"), "uptime_seconds": 1, "requests_total": 0, "loaded": true, "build": {"version": "test", "features": []}, "version": "test",
         })
     }
 
     async fn serving(instance: &str, max_inputs: usize) -> (MockServer, tempfile::TempDir) {
-        // Not pooled: dropping it must close the port.
         let server = MockServer::builder().start().await;
         Mock::given(method("GET"))
             .and(path("/health"))
@@ -370,7 +398,6 @@ mod tests {
         let vectors = embedder.embed(&texts).await.unwrap();
         assert_eq!(
             vectors,
-            // "P: a" is 4 bytes.
             vec![
                 vec![1.0, 4.0],
                 vec![1.0, 5.0],
@@ -382,7 +409,6 @@ mod tests {
         assert_eq!(query, vec![1.0, 4.0]);
         assert_eq!(local.calls.load(Ordering::SeqCst), 0);
 
-        // batch_size 3 splits four passages into 3 + 1 requests.
         let requests = embed_requests(&server).await;
         assert_eq!(
             requests,
@@ -392,7 +418,6 @@ mod tests {
                 json!({"inputs": ["Q: q"], "truncate": true}),
             ]
         );
-        // Identity and truncation counts stay the in-process engine's.
         assert_eq!(embedder.id(), "Fake/Model");
         assert_eq!(embedder.count_truncated(&texts).await.unwrap(), 7);
         assert!(embedder.is_deterministic());
@@ -435,9 +460,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_foreign_launchers_server_is_adopted_by_kind_and_model() {
+        let root = tempfile::tempdir().unwrap();
+        let (server, dir) = serving("Foreign-Key-xyz", 512).await;
+        let published = root.path().join("Foreign-Key-xyz");
+        std::fs::create_dir_all(&published).unwrap();
+        std::fs::copy(dir.path().join("host"), published.join("host")).unwrap();
+        std::fs::copy(dir.path().join("port"), published.join("port")).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/embed"))
+            .respond_with(Tei)
+            .mount(&server)
+            .await;
+
+        let local = Local::default();
+        let own = tempfile::tempdir().unwrap();
+        let embedder = served(&local, own.path())
+            .with_target("Fake/Model".to_string(), 2048, None, None)
+            .with_serve_root(root.path().to_path_buf());
+        assert_eq!(embedder.embed_query("q").await.unwrap(), vec![1.0, 4.0]);
+        assert_eq!(local.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn a_server_that_goes_away_falls_back_for_the_rest_of_the_run() {
         let (server, dir) = serving(INSTANCE, 512).await;
-        // Shutting down after a wedged pass.
         Mock::given(method("POST"))
             .and(path("/embed"))
             .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": "wedged"})))
@@ -451,7 +498,6 @@ mod tests {
         assert_eq!(embed_requests(&server).await.len(), 1);
         assert_eq!(local.calls.load(Ordering::SeqCst), 2);
 
-        // Connection refused (idle exit between probe and request).
         let (server, dir) = serving(INSTANCE, 512).await;
         let local = Local::default();
         let embedder = served(&local, dir.path());
@@ -461,8 +507,6 @@ mod tests {
         assert_eq!(local.calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The server dies after accepting the connection: the request fails
-    /// with a reset, not a refused connection, and must still fall back.
     #[tokio::test]
     async fn a_connection_reset_without_a_response_falls_back() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -472,10 +516,9 @@ mod tests {
             "status": "ok", "model_id": "Fake/Model", "dimension": 2, "dtype": "f32",
             "device": "cpu", "attention": "eager", "max_length": 2048, "max_inputs": 512,
             "instance": INSTANCE, "pid": 1, "host": addr.ip().to_string(),
-            "port": addr.port(), "url": format!("http://{addr}"), "version": "test",
+            "port": addr.port(), "url": format!("http://{addr}"), "uptime_seconds": 1, "requests_total": 0, "loaded": true, "build": {"version": "test", "features": []}, "version": "test",
         }))
         .unwrap();
-        // Answers `/health`; reads `/embed` and closes without a response.
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let health = health.clone();

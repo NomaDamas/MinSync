@@ -1,13 +1,8 @@
-//! Issue #87: a sync that finds the workspace lock held reports who holds it,
-//! and `--wait-timeout` bounds `--wait`.
-
 use assert_cmd::Command;
 use minsync::config::Config;
 use minsync::state::FileLock;
 use std::time::{Duration, Instant};
 
-/// An initialized workspace whose lock is held by this test process, as a
-/// running `minsync sync` would hold it.
 fn locked_workspace() -> (tempfile::TempDir, FileLock) {
     let root = tempfile::tempdir().expect("create workspace");
     let minsync_dir = root.path().join(".minsync");
@@ -88,7 +83,6 @@ fn sync_wait_timeout_gives_up_with_lock_failed() {
 
 #[test]
 fn bare_pid_lock_file_still_reports_the_pid() {
-    // A lock file written by minsync 0.5 and older holds only the pid.
     let holder = minsync::state::parse_lock_holder("12345\n").expect("parse bare pid");
     assert_eq!(holder.pid, Some(12345));
     assert_eq!(holder.started_at, None);

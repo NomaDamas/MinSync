@@ -1,14 +1,14 @@
-//! Dedicated worker thread that owns the LanceDB connection. The public
-//! store communicates over an mpsc command channel so the blocking LanceDB
-//! runtime never nests inside a caller's tokio runtime.
-
 use super::inner::LanceDbInner;
 use super::{to_store_error, IndexingConfig};
 use crate::error::Result;
+use crate::sparse::SparseVector;
 use crate::types::IndexState;
-use crate::vectorstore::{Document, DocumentUpdate, Filter, QueryHit};
+use crate::vectorstore::{
+    Document, DocumentUpdate, Filter, QueryHit, SparseTarget, StoredChunk, StoredEmbedding,
+};
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
+use tokio::sync::{mpsc as async_mpsc, RwLock};
 
 pub(super) type Resp<T> = mpsc::Sender<Result<T>>;
 
@@ -18,8 +18,11 @@ pub(super) enum Command {
     Fetch(Vec<String>, Resp<Vec<Document>>),
     FetchEmbeddingsByContentHash(Vec<String>, Resp<HashMap<String, Vec<f32>>>),
     Documents(Resp<Vec<Document>>),
+    Embeddings(Resp<Vec<StoredEmbedding>>),
+    ScanChunks(Option<String>, usize, Resp<Vec<StoredChunk>>),
     ExistingIds(Vec<String>, Resp<std::collections::HashSet<String>>),
     InsertNew(Vec<Document>, Resp<()>),
+    InsertNewChunks(Vec<StoredChunk>, Resp<()>),
     Delete(Filter, Resp<usize>),
     Query {
         vector: Vec<f32>,
@@ -27,19 +30,47 @@ pub(super) enum Command {
         topk: usize,
         resp: Resp<Vec<QueryHit>>,
     },
-    QueryText {
-        text: String,
+    RowsMissingSparse {
+        model: String,
+        scope: Option<Filter>,
+        limit: usize,
+        resp: Resp<Vec<SparseTarget>>,
+    },
+    CountMissingSparse(String, Resp<usize>),
+    SetSparse {
+        model: String,
+        rows: Vec<(String, SparseVector)>,
+        resp: Resp<()>,
+    },
+    FetchSparseByContentHash {
+        model: String,
+        hashes: Vec<String>,
+        resp: Resp<HashMap<String, SparseVector>>,
+    },
+    QuerySparse {
+        model: String,
+        vector: SparseVector,
+        filter: Option<Filter>,
+        topk: usize,
+        resp: Resp<Vec<QueryHit>>,
+    },
+    QueryBm25 {
+        query: String,
+        language: String,
         filter: Option<Filter>,
         topk: usize,
         resp: Resp<Vec<QueryHit>>,
     },
     Flush(Resp<()>),
+    Optimize(Resp<()>),
     Checkpoint(Resp<()>),
     FragmentCount(Resp<usize>),
     DocCount(Resp<usize>),
     AllPaths(Resp<Vec<String>>),
     IndexNames(Resp<Vec<String>>),
     IndexState(Resp<IndexState>),
+    SparseIndexReady(Resp<bool>),
+    Bm25IndexReady(Resp<bool>),
     Shutdown,
 }
 
@@ -47,9 +78,8 @@ pub(super) fn run_worker(
     uri: String,
     dim: usize,
     indexing: IndexingConfig,
-    language: String,
     read_only: bool,
-    cmd_rx: mpsc::Receiver<Command>,
+    mut cmd_rx: async_mpsc::UnboundedReceiver<Command>,
     init_tx: mpsc::Sender<Result<()>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -64,63 +94,175 @@ pub(super) fn run_worker(
         }
     };
 
-    let inner = match rt.block_on(LanceDbInner::open(&uri, dim, indexing, language, read_only)) {
-        Ok(inner) => inner,
-        Err(error) => {
-            let _ = init_tx.send(Err(error));
+    rt.block_on(async move {
+        let inner = match LanceDbInner::open(&uri, dim, indexing, read_only).await {
+            Ok(inner) => Arc::new(RwLock::new(inner)),
+            Err(error) => {
+                let _ = init_tx.send(Err(error));
+                return;
+            }
+        };
+
+        if init_tx.send(Ok(())).is_err() {
             return;
         }
-    };
 
-    if init_tx.send(Ok(())).is_err() {
-        return;
-    }
-
-    while let Ok(command) = cmd_rx.recv() {
-        match command {
-            Command::Upsert(docs, resp) => send_response(resp, rt.block_on(inner.upsert(docs))),
-            Command::Update(updates, resp) => {
-                send_response(resp, rt.block_on(inner.update(updates)))
+        while let Some(command) = cmd_rx.recv().await {
+            match command {
+                Command::Query {
+                    vector,
+                    filter,
+                    topk,
+                    resp,
+                } => {
+                    let guard = Arc::clone(&inner).read_owned().await;
+                    tokio::spawn(async move {
+                        let res = guard.query(vector, filter, topk).await;
+                        send_response(resp, res);
+                    });
+                }
+                Command::QuerySparse {
+                    model,
+                    vector,
+                    filter,
+                    topk,
+                    resp,
+                } => {
+                    let guard = Arc::clone(&inner).read_owned().await;
+                    tokio::spawn(async move {
+                        let res = guard.query_sparse(model, vector, filter, topk).await;
+                        send_response(resp, res);
+                    });
+                }
+                Command::QueryBm25 {
+                    query,
+                    language,
+                    filter,
+                    topk,
+                    resp,
+                } => {
+                    let guard = Arc::clone(&inner).read_owned().await;
+                    tokio::spawn(async move {
+                        let res = guard.query_bm25(query, language, filter, topk).await;
+                        send_response(resp, res);
+                    });
+                }
+                Command::Upsert(docs, resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.upsert(docs).await);
+                }
+                Command::Update(updates, resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.update(updates).await);
+                }
+                Command::Fetch(ids, resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.fetch(ids).await);
+                }
+                Command::FetchEmbeddingsByContentHash(hashes, resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.fetch_embeddings_by_content_hash(hashes).await);
+                }
+                Command::Documents(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.documents().await);
+                }
+                Command::Embeddings(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.embeddings().await);
+                }
+                Command::ScanChunks(after, limit, resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.scan_chunks(after, limit).await);
+                }
+                Command::ExistingIds(ids, resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.existing_ids(ids).await);
+                }
+                Command::InsertNew(docs, resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.insert_new(docs).await);
+                }
+                Command::InsertNewChunks(chunks, resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.insert_new_chunks(chunks).await);
+                }
+                Command::Delete(filter, resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.delete_by_filter(filter).await);
+                }
+                Command::RowsMissingSparse {
+                    model,
+                    scope,
+                    limit,
+                    resp,
+                } => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.rows_missing_sparse(model, scope, limit).await);
+                }
+                Command::CountMissingSparse(model, resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.count_missing_sparse(model).await);
+                }
+                Command::SetSparse { model, rows, resp } => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.set_sparse(model, rows).await);
+                }
+                Command::FetchSparseByContentHash {
+                    model,
+                    hashes,
+                    resp,
+                } => {
+                    let guard = inner.read().await;
+                    send_response(
+                        resp,
+                        guard.fetch_sparse_by_content_hash(model, hashes).await,
+                    );
+                }
+                Command::Flush(resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.flush().await);
+                }
+                Command::Optimize(resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.optimize().await);
+                }
+                Command::Checkpoint(resp) => {
+                    let mut guard = inner.write().await;
+                    send_response(resp, guard.checkpoint().await);
+                }
+                Command::FragmentCount(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.fragment_count().await);
+                }
+                Command::DocCount(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.doc_count().await);
+                }
+                Command::AllPaths(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.all_paths().await);
+                }
+                Command::IndexNames(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.index_names().await);
+                }
+                Command::IndexState(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.index_state().await);
+                }
+                Command::SparseIndexReady(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.sparse_index_ready().await);
+                }
+                Command::Bm25IndexReady(resp) => {
+                    let guard = inner.read().await;
+                    send_response(resp, guard.bm25_index_ready().await);
+                }
+                Command::Shutdown => break,
             }
-            Command::Fetch(ids, resp) => send_response(resp, rt.block_on(inner.fetch(ids))),
-            Command::FetchEmbeddingsByContentHash(hashes, resp) => send_response(
-                resp,
-                rt.block_on(inner.fetch_embeddings_by_content_hash(hashes)),
-            ),
-            Command::Documents(resp) => send_response(resp, rt.block_on(inner.documents())),
-            Command::ExistingIds(ids, resp) => {
-                send_response(resp, rt.block_on(inner.existing_ids(ids)))
-            }
-            Command::InsertNew(docs, resp) => {
-                send_response(resp, rt.block_on(inner.insert_new(docs)))
-            }
-            Command::Delete(filter, resp) => {
-                send_response(resp, rt.block_on(inner.delete_by_filter(filter)));
-            }
-            Command::Query {
-                vector,
-                filter,
-                topk,
-                resp,
-            } => send_response(resp, rt.block_on(inner.query(vector, filter, topk))),
-            Command::QueryText {
-                text,
-                filter,
-                topk,
-                resp,
-            } => send_response(resp, rt.block_on(inner.query_text(text, filter, topk))),
-            Command::Flush(resp) => send_response(resp, rt.block_on(inner.flush())),
-            Command::Checkpoint(resp) => send_response(resp, rt.block_on(inner.checkpoint())),
-            Command::FragmentCount(resp) => {
-                send_response(resp, rt.block_on(inner.fragment_count()));
-            }
-            Command::DocCount(resp) => send_response(resp, rt.block_on(inner.doc_count())),
-            Command::AllPaths(resp) => send_response(resp, rt.block_on(inner.all_paths())),
-            Command::IndexNames(resp) => send_response(resp, rt.block_on(inner.index_names())),
-            Command::IndexState(resp) => send_response(resp, rt.block_on(inner.index_state())),
-            Command::Shutdown => break,
         }
-    }
+    });
 }
 
 fn send_response<T>(resp: Resp<T>, result: Result<T>) {

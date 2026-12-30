@@ -1,9 +1,7 @@
-//! ANN index configuration and maintenance policy.
-
-use super::{to_store_error, DISTANCE_TYPE, VECTOR_COLUMN};
+use super::{to_store_error, BM25_TOKENS_COLUMN, DISTANCE_TYPE, VECTOR_COLUMN};
 use crate::error::{MinSyncError, Result};
-use lancedb::index::scalar::BTreeIndexBuilder;
-use lancedb::index::scalar::FtsIndexBuilder;
+use crate::hardware::Hardware;
+use lancedb::index::scalar::{BTreeIndexBuilder, FtsIndexBuilder};
 use lancedb::index::vector::IvfHnswSqIndexBuilder;
 use lancedb::index::Index;
 use lancedb::table::{CompactionOptions, OptimizeAction, OptimizeOptions};
@@ -11,43 +9,29 @@ use lancedb::Table;
 
 pub(super) const DEFAULT_INDEX_BUILD_THRESHOLD: usize = 256;
 pub(super) const DEFAULT_INDEX_OPTIMIZE_DELTA_THRESHOLD: usize = 10_000;
-pub(super) const DEFAULT_COMPACT_FRAGMENT_THRESHOLD: usize = 64;
+pub(super) const DEFAULT_COMPACT_FRAGMENT_THRESHOLD: usize = 16;
+pub(super) const DEFAULT_COMPACT_TARGET_ROWS: usize = 16_384;
+pub(super) const DEFAULT_BM25_FTS_MEMORY_LIMIT_MB: u64 = 256;
+pub(super) const DEFAULT_BM25_FTS_NUM_WORKERS: usize = 2;
+pub(super) const DEFAULT_BM25_FTS_MAX_SEGMENTS: u32 = 32;
+pub(super) const DEFAULT_CHECKPOINT_SCALAR_UNINDEXED_THRESHOLD: usize = 25_000;
+pub(super) const DEFAULT_CHECKPOINT_BM25_UNINDEXED_THRESHOLD: usize = 16_384;
 
-/// Columns every sync filter hits: `id` (fetch / metadata update / upsert
-/// replace) and `path` (per-file sweep). Without a scalar index each such
-/// predicate opens every fragment, so cost grows with fragment count.
 const SCALAR_INDEX_COLUMNS: &[&str] = &["id", "path"];
 
-/// ANN index maintenance thresholds. These are tuning knobs, not capacity
-/// limits: any number of vectors can be stored and searched regardless of these
-/// values. They only decide *when* index maintenance runs.
-///
-/// The two thresholds are NOT a min/max pair on the same quantity. They gate
-/// two distinct, mutually exclusive events that measure different things:
-/// `index_build_threshold` triggers the one-time `create_index` (compared
-/// against TOTAL rows), while `index_optimize_delta_threshold` triggers the
-/// recurring incremental `optimize` (compared against UNINDEXED-delta rows).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IndexingConfig {
-    /// Build the ANN index once the table's TOTAL row count reaches this value.
-    /// Below it, an exact flat scan is fast enough and IVF lacks the data to
-    /// train good partitions. This gates a one-time `create_index`.
     pub index_build_threshold: usize,
-    /// Fold the unindexed delta into the existing index once that delta reaches
-    /// this value. The delta counts only rows not yet covered by the index (not
-    /// the total row count). New rows stay searchable (via flat scan over the
-    /// delta) throughout; this bounds how large that flat portion grows before a
-    /// recurring incremental `optimize` runs. Raise it to optimize less often,
-    /// lower it to keep query latency tighter.
     pub index_optimize_delta_threshold: usize,
-    /// Mid-sync `checkpoint` compacts once the table has at least this many
-    /// fragments. Bounds how fragmented the store can get inside one long
-    /// sync (and so how slow a killed-and-restarted sync is to reopen).
     pub compact_fragment_threshold: usize,
-    /// Build and maintain the ANN index over the vector column. Off for
-    /// BM25-only stores, whose vectors are placeholders: an HNSW build over
-    /// identical zero vectors is meaningless and can fail.
+    pub compact_target_rows: usize,
     pub build_ann_index: bool,
+    pub sparse_inverted_index: bool,
+    pub sparse_index_min_rows: usize,
+    pub sparse_index_memory_postings: usize,
+    pub bm25_inverted_index: bool,
+    pub bm25_index_min_rows: usize,
+    pub bm25_language: String,
 }
 
 impl Default for IndexingConfig {
@@ -56,15 +40,19 @@ impl Default for IndexingConfig {
             index_build_threshold: DEFAULT_INDEX_BUILD_THRESHOLD,
             index_optimize_delta_threshold: DEFAULT_INDEX_OPTIMIZE_DELTA_THRESHOLD,
             compact_fragment_threshold: DEFAULT_COMPACT_FRAGMENT_THRESHOLD,
+            compact_target_rows: DEFAULT_COMPACT_TARGET_ROWS,
             build_ann_index: true,
+            sparse_inverted_index: true,
+            sparse_index_min_rows: super::sparse_index::DEFAULT_MIN_ROWS,
+            sparse_index_memory_postings: Hardware::probe().sparse_index_memory_postings(),
+            bm25_inverted_index: true,
+            bm25_index_min_rows: super::bm25_index::DEFAULT_MIN_ROWS,
+            bm25_language: crate::bm25::tokenizer::DEFAULT_LANGUAGE.to_string(),
         }
     }
 }
 
 impl IndexingConfig {
-    /// Parse indexing knobs from `[vectorstore.options]`. Unknown/missing keys
-    /// fall back to defaults; `0` is rejected since it would index empty tables
-    /// or optimize on every flush.
     pub fn from_options(options: Option<&toml::Value>) -> Result<Self> {
         let mut config = Self::default();
         let Some(options) = options else {
@@ -80,6 +68,33 @@ impl IndexingConfig {
         if let Some(value) = options.get("compact_fragment_threshold") {
             config.compact_fragment_threshold =
                 parse_positive_usize(value, "compact_fragment_threshold")?;
+        }
+        if let Some(value) = options.get("compact_target_rows") {
+            config.compact_target_rows = parse_positive_usize(value, "compact_target_rows")?;
+        }
+        if let Some(value) = options.get("sparse_inverted_index") {
+            config.sparse_inverted_index = value.as_bool().ok_or_else(|| {
+                MinSyncError::Config(
+                    "vectorstore.options.sparse_inverted_index must be a boolean".into(),
+                )
+            })?;
+        }
+        if let Some(value) = options.get("sparse_index_min_rows") {
+            config.sparse_index_min_rows = parse_positive_usize(value, "sparse_index_min_rows")?;
+        }
+        if let Some(value) = options.get("sparse_index_memory_postings") {
+            config.sparse_index_memory_postings =
+                parse_positive_usize(value, "sparse_index_memory_postings")?;
+        }
+        if let Some(value) = options.get("bm25_inverted_index") {
+            config.bm25_inverted_index = value.as_bool().ok_or_else(|| {
+                MinSyncError::Config(
+                    "vectorstore.options.bm25_inverted_index must be a boolean".into(),
+                )
+            })?;
+        }
+        if let Some(value) = options.get("bm25_index_min_rows") {
+            config.bm25_index_min_rows = parse_positive_usize(value, "bm25_index_min_rows")?;
         }
         Ok(config)
     }
@@ -99,10 +114,11 @@ fn parse_positive_usize(value: &toml::Value, key: &str) -> Result<usize> {
     Ok(parsed)
 }
 
-/// Create the BTree indexes on [`SCALAR_INDEX_COLUMNS`] if missing and fold
-/// rows written since the last build into them. Returns without touching the
-/// table when everything is already current.
-pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
+pub(super) async fn maintain_scalar_indexes(table: &Table, min_unindexed: usize) -> Result<()> {
+    let threshold = min_unindexed.max(1);
+    if threshold > 1 && table.count_rows(None).await.map_err(to_store_error)? < threshold {
+        return Ok(());
+    }
     let indices = table.list_indices().await.map_err(to_store_error)?;
     let mut names = Vec::new();
     for column in SCALAR_INDEX_COLUMNS {
@@ -128,12 +144,11 @@ pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
             .map_err(to_store_error)?
             .map(|stats| stats.num_unindexed_rows)
             .unwrap_or(0);
-        if unindexed > 0 {
+        if unindexed >= threshold {
             stale.push(name);
         }
     }
     if !stale.is_empty() {
-        // `OptimizeOptions` is non_exhaustive: set fields on a default value.
         let mut options = OptimizeOptions::default();
         options.index_names = Some(stale);
         table
@@ -144,21 +159,31 @@ pub(super) async fn maintain_scalar_indexes(table: &Table) -> Result<()> {
     Ok(())
 }
 
-/// Compact all fragments (rewriting deletions) when the table holds at
-/// least `threshold` of them. Returns whether a compaction ran.
-pub(super) async fn compact_if_fragmented(table: &Table, threshold: usize) -> Result<bool> {
-    let fragments = table
-        .stats()
-        .await
-        .map_err(to_store_error)?
-        .fragment_stats
-        .num_fragments;
-    if fragments < threshold {
+pub(super) fn compaction_options(target_rows: usize) -> CompactionOptions {
+    let hw = Hardware::probe();
+    CompactionOptions {
+        target_rows_per_fragment: target_rows,
+        num_threads: hw.compaction_num_threads(),
+        ..CompactionOptions::default()
+    }
+}
+
+pub(super) async fn needs_compaction(table: &Table, threshold: usize) -> Result<bool> {
+    let stats = table.stats().await.map_err(to_store_error)?.fragment_stats;
+    Ok(stats.num_small_fragments >= threshold)
+}
+
+pub(super) async fn compact_if_fragmented(
+    table: &Table,
+    threshold: usize,
+    target_rows: usize,
+) -> Result<bool> {
+    if !needs_compaction(table, threshold).await? {
         return Ok(false);
     }
     table
         .optimize(OptimizeAction::Compact {
-            options: CompactionOptions::default(),
+            options: compaction_options(target_rows),
             remap_options: None,
         })
         .await
@@ -166,34 +191,23 @@ pub(super) async fn compact_if_fragmented(table: &Table, threshold: usize) -> Re
     Ok(true)
 }
 
-/// Ensure the vector column is ANN-indexed and keep that index current.
-///
-/// LanceDB never auto-indexes inserted rows: a fresh table answers queries
-/// with an exhaustive `KNNFlatSearch`, and rows added after `create_index`
-/// stay in an unindexed delta that is flat-scanned on every query. This
-/// function (a) builds the index once enough rows exist, then (b) folds the
-/// unindexed delta into the existing index via an incremental `optimize`
-/// (no k-means retrain) once the delta grows large enough to hurt latency.
 pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> Result<()> {
+    maintain_index_with_delta(table, indexing, indexing.index_optimize_delta_threshold).await
+}
+
+pub(super) async fn maintain_index_for_optimize(
+    table: &Table,
+    indexing: &IndexingConfig,
+) -> Result<()> {
+    maintain_index_with_delta(table, indexing, 1).await
+}
+
+async fn maintain_index_with_delta(
+    table: &Table,
+    indexing: &IndexingConfig,
+    min_unindexed: usize,
+) -> Result<()> {
     let indices = table.list_indices().await.map_err(to_store_error)?;
-    if !indices
-        .iter()
-        .any(|index| index.columns.iter().any(|column| column == "lexical_text"))
-    {
-        table
-            .create_index(
-                &["lexical_text"],
-                Index::FTS(
-                    FtsIndexBuilder::default()
-                        .stem(false)
-                        .remove_stop_words(false)
-                        .ascii_folding(false),
-                ),
-            )
-            .execute()
-            .await
-            .map_err(to_store_error)?;
-    }
 
     if !indexing.build_ann_index {
         return Ok(());
@@ -221,9 +235,11 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
                 .map_err(to_store_error)?
                 .map(|stats| stats.num_unindexed_rows)
                 .unwrap_or(0);
-            if unindexed >= indexing.index_optimize_delta_threshold {
+            if unindexed >= min_unindexed.max(1) {
+                let mut options = OptimizeOptions::default();
+                options.index_names = Some(vec![index.name]);
                 table
-                    .optimize(OptimizeAction::Index(OptimizeOptions::default()))
+                    .optimize(OptimizeAction::Index(options))
                     .await
                     .map_err(to_store_error)?;
             }
@@ -232,9 +248,135 @@ pub(super) async fn maintain_index(table: &Table, indexing: &IndexingConfig) -> 
     Ok(())
 }
 
-/// IVF-HNSW-SQ index pinned to [`DISTANCE_TYPE`]. The metric is set
-/// explicitly because the builder defaults to L2, which would silently
-/// mismatch the Cosine queries this store issues.
+fn bm25_fts_index() -> Index {
+    let hw = Hardware::probe();
+    Index::FTS(
+        FtsIndexBuilder::default()
+            .base_tokenizer("whitespace".to_string())
+            .with_position(false)
+            .max_token_length(None)
+            .lower_case(false)
+            .stem(false)
+            .remove_stop_words(false)
+            .ascii_folding(false)
+            .memory_limit_mb(
+                hw.bm25_fts_memory_limit_mb()
+                    .min(DEFAULT_BM25_FTS_MEMORY_LIMIT_MB),
+            )
+            .num_workers(hw.bm25_fts_num_workers().min(DEFAULT_BM25_FTS_NUM_WORKERS)),
+    )
+}
+
+pub(super) async fn drop_bm25_fts_index(table: &Table) -> Result<()> {
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    for index in indices.into_iter().filter(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    }) {
+        table
+            .drop_index(&index.name)
+            .await
+            .map_err(to_store_error)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn maintain_bm25_fts_index(
+    table: &Table,
+    min_rows: usize,
+    min_unindexed: usize,
+    force_merge: bool,
+) -> Result<bool> {
+    let rows = table.count_rows(None).await.map_err(to_store_error)?;
+    if rows < min_rows {
+        drop_bm25_fts_index(table).await?;
+        return Ok(false);
+    }
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    let existing = indices.into_iter().find(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    });
+    match existing {
+        None => {
+            table
+                .create_index(&[BM25_TOKENS_COLUMN], bm25_fts_index())
+                .execute()
+                .await
+                .map_err(to_store_error)?;
+            Ok(true)
+        }
+        Some(index) => {
+            let stats = table
+                .index_stats(&index.name)
+                .await
+                .map_err(to_store_error)?;
+            let unindexed = stats.as_ref().map(|s| s.num_unindexed_rows).unwrap_or(0);
+            let segments = stats.and_then(|s| s.num_indices).unwrap_or(1);
+            let threshold = min_unindexed.max(1);
+            if force_merge && (unindexed > 0 || segments > 1) {
+                let mut options = OptimizeOptions::merge(segments as usize);
+                options.index_names = Some(vec![index.name]);
+                table
+                    .optimize(OptimizeAction::Index(options))
+                    .await
+                    .map_err(to_store_error)?;
+            } else if unindexed >= threshold {
+                let mut options = if segments >= DEFAULT_BM25_FTS_MAX_SEGMENTS {
+                    OptimizeOptions::merge(segments as usize)
+                } else {
+                    OptimizeOptions::append()
+                };
+                options.index_names = Some(vec![index.name]);
+                table
+                    .optimize(OptimizeAction::Index(options))
+                    .await
+                    .map_err(to_store_error)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bm25FtsInfo {
+    pub segments: u32,
+    pub indexed_rows: usize,
+    pub unindexed_rows: usize,
+}
+
+pub(super) async fn bm25_fts_info(table: &Table) -> Result<Option<Bm25FtsInfo>> {
+    let indices = table.list_indices().await.map_err(to_store_error)?;
+    let Some(index) = indices.into_iter().find(|index| {
+        index
+            .columns
+            .iter()
+            .any(|column| column == BM25_TOKENS_COLUMN)
+    }) else {
+        return Ok(None);
+    };
+    let stats = table
+        .index_stats(&index.name)
+        .await
+        .map_err(to_store_error)?;
+    Ok(stats.map(|s| Bm25FtsInfo {
+        segments: s.num_indices.unwrap_or(1),
+        indexed_rows: s.num_indexed_rows,
+        unindexed_rows: s.num_unindexed_rows,
+    }))
+}
+
+pub(super) async fn bm25_fts_index_ready(table: &Table) -> Result<bool> {
+    Ok(bm25_fts_info(table)
+        .await?
+        .map(|info| info.indexed_rows > 0 && info.unindexed_rows == 0)
+        .unwrap_or(false))
+}
+
 fn vector_index() -> Index {
     Index::IvfHnswSq(IvfHnswSqIndexBuilder::default().distance_type(DISTANCE_TYPE))
 }

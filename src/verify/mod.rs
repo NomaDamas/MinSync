@@ -1,10 +1,5 @@
-//! Index consistency verification.
-//!
-//! Module layout: [`status`](mod@status) reports sync state, [`health`]
-//! checks the environment, [`sampling`] recomputes expected doc IDs, and
-//! this file orchestrates `minsync verify` (basic checks + stale repair).
-
 mod health;
+mod integrity;
 mod sampling;
 mod status;
 
@@ -16,9 +11,9 @@ use crate::config::Config;
 use crate::error::{MinSyncError, Result};
 use crate::manifest::Manifest;
 use crate::state::Cursor;
-use crate::types::{EmbeddingIntegrityPair, EmbeddingIntegrityResult, VerifyResult};
-use crate::vectorstore::similarity::cosine_similarity;
+use crate::types::{EmbeddingIntegrityResult, VerifyResult};
 use crate::vectorstore::{Filter, VectorStore};
+use integrity::check_embedding_integrity;
 use sampling::{expected_doc_ids, sample_paths};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -56,8 +51,6 @@ pub async fn verify(
             .is_some_and(|active_cursor| active_cursor.chunk_schema_id == chunker.schema_id()),
     );
 
-    // Paths the scan could not inspect are unknown, never stale: carrying
-    // them keeps `--fix` from deleting their chunks (issue #79).
     let stored_manifest = Manifest::load(&minsync_dir.join("manifest.json")).ok();
     let (manifest, _, unknown_paths) = Manifest::scan_keeping_unknown_with_max_file_bytes(
         root,
@@ -103,7 +96,11 @@ pub async fn verify(
         }
     }
     basic_checks.insert("sample_chunks_match".to_string(), sample_ok);
-    let embedding_integrity = check_embedding_integrity(store)?;
+    let embedding_integrity = if config.is_sparse_only() {
+        EmbeddingIntegrityResult::default()
+    } else {
+        check_embedding_integrity(store)?
+    };
     basic_checks.insert(
         "embedding_integrity".to_string(),
         embedding_integrity.flagged_pairs.is_empty(),
@@ -118,28 +115,6 @@ pub async fn verify(
     })
 }
 
-fn check_embedding_integrity(store: &dyn VectorStore) -> Result<EmbeddingIntegrityResult> {
-    let mut documents = store.documents()?;
-    documents.sort_by(|left, right| left.id.cmp(&right.id));
-    let mut flagged_pairs = Vec::new();
-
-    for (left_index, left) in documents.iter().enumerate() {
-        for right in documents.iter().skip(left_index + 1) {
-            if cosine_similarity(&left.embedding, &right.embedding) < 0.999
-                || !texts_differ_substantially(&left.text, &right.text)
-            {
-                continue;
-            }
-            flagged_pairs.push(EmbeddingIntegrityPair {
-                chunk_ids: vec![left.id.clone(), right.id.clone()],
-                paths: vec![left.path.clone(), right.path.clone()],
-            });
-        }
-    }
-
-    Ok(EmbeddingIntegrityResult { flagged_pairs })
-}
-
 fn texts_differ_substantially(left: &str, right: &str) -> bool {
     if left == right {
         return false;
@@ -150,8 +125,6 @@ fn texts_differ_substantially(left: &str, right: &str) -> bool {
     union == 0 || left_terms.intersection(&right_terms).count() * 2 < union
 }
 
-/// Paths present in the store but absent from the manifest (deleted or
-/// newly ignored files whose chunks were never swept).
 fn find_stale_paths(manifest: &Manifest, store: &dyn VectorStore) -> Vec<String> {
     let manifest_paths: HashSet<_> = manifest.files.keys().cloned().collect();
     store
@@ -161,8 +134,6 @@ fn find_stale_paths(manifest: &Manifest, store: &dyn VectorStore) -> Vec<String>
         .collect()
 }
 
-/// Delete all chunks for the given stale paths. Returns true when anything
-/// was actually deleted (and flushed).
 fn repair_stale_paths(
     store: &mut dyn VectorStore,
     config: &Config,
@@ -190,10 +161,12 @@ mod tests {
     use crate::id::content_hash;
     use crate::state::Transaction;
     use crate::sync::MinSync;
-    use crate::types::SyncState;
+    use crate::types::{EmbeddingIntegrityPair, SyncState};
     use crate::vectorstore::memory::InMemoryStore;
+    use crate::vectorstore::similarity::cosine_similarity;
     use crate::vectorstore::{Document, DocumentUpdate, QueryHit};
     use async_trait::async_trait;
+    use integrity::MAX_FLAGGED_PAIRS;
     use tempfile::TempDir;
 
     struct MockEmbedder;
@@ -203,9 +176,17 @@ mod tests {
         before_repair: crate::types::IndexState,
         after_repair: crate::types::IndexState,
         repaired: bool,
+        full_scans: std::sync::atomic::AtomicUsize,
     }
 
     impl VectorStore for StateTrackingStore {
+        fn scan_chunks(
+            &self,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<crate::vectorstore::StoredChunk>> {
+            self.inner.scan_chunks(after, limit)
+        }
         fn upsert(&mut self, docs: &[Document]) -> Result<()> {
             self.inner.upsert(docs)
         }
@@ -219,6 +200,8 @@ mod tests {
         }
 
         fn documents(&self) -> Result<Vec<Document>> {
+            self.full_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.documents()
         }
 
@@ -239,13 +222,43 @@ mod tests {
             self.inner.query(vector, filter, topk)
         }
 
-        fn query_text(
+        fn rows_missing_sparse(
             &self,
-            text: &str,
+            model: &str,
+            scope: Option<&crate::vectorstore::Filter>,
+            limit: usize,
+        ) -> Result<Vec<crate::vectorstore::SparseTarget>> {
+            self.inner.rows_missing_sparse(model, scope, limit)
+        }
+
+        fn count_missing_sparse(&self, model: &str) -> Result<usize> {
+            self.inner.count_missing_sparse(model)
+        }
+
+        fn set_sparse(
+            &mut self,
+            model: &str,
+            rows: &[(String, crate::sparse::SparseVector)],
+        ) -> Result<()> {
+            self.inner.set_sparse(model, rows)
+        }
+
+        fn fetch_sparse_by_content_hash(
+            &self,
+            model: &str,
+            hashes: &[String],
+        ) -> Result<HashMap<String, crate::sparse::SparseVector>> {
+            self.inner.fetch_sparse_by_content_hash(model, hashes)
+        }
+
+        fn query_sparse(
+            &self,
+            model: &str,
+            vector: &crate::sparse::SparseVector,
             filter: Option<&Filter>,
             topk: usize,
         ) -> Result<Vec<QueryHit>> {
-            self.inner.query_text(text, filter, topk)
+            self.inner.query_sparse(model, vector, filter, topk)
         }
 
         fn flush(&mut self) -> Result<()> {
@@ -381,12 +394,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_status_first_sync_interrupted() {
+        let (dir, sync, _chunker, _embedder, _store) = fixture();
+        let config = sync
+            .init(false, "openai:text-embedding-3-small", "recursive")
+            .expect("init succeeds");
+        Transaction::new(&config.source_id, "token", None, "sha256:next")
+            .save(&dir.path().join(".minsync").join("txn.json"))
+            .expect("save transaction");
+
+        let result = status(&dir.path().join(".minsync"))
+            .await
+            .expect("status succeeds");
+
+        assert_eq!(result.state, SyncState::Interrupted);
+        assert_eq!(result.last_synced_at, None);
+    }
+
+    #[tokio::test]
     async fn test_check_all_pass() {
         let (dir, sync, _chunker, embedder, store) = fixture();
         sync.init(false, "openai:text-embedding-3-small", "recursive")
             .expect("init succeeds");
 
-        let result = check(&dir.path().join(".minsync"), &embedder, &store)
+        let result = check(&dir.path().join(".minsync"), &embedder, None, &store)
             .await
             .expect("check succeeds");
 
@@ -396,30 +427,77 @@ mod tests {
         assert!(result.errors.is_empty());
     }
 
-    struct LexicalOnly;
+    struct ProbeSparse(Result<()>);
 
     #[async_trait::async_trait]
-    impl Embedder for LexicalOnly {
+    impl crate::sparse::SparseEncoder for ProbeSparse {
         fn id(&self) -> &str {
-            "none"
+            "probe/sparse"
         }
-
-        fn is_lexical_only(&self) -> bool {
-            true
+        async fn encode(&self, texts: &[String]) -> Result<Vec<crate::sparse::SparseVector>> {
+            Ok(texts.iter().map(|_| Default::default()).collect())
         }
-
-        async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            panic!("check must not probe a lexical-only embedder");
+        async fn encode_query(&self, _text: &str) -> Result<crate::sparse::SparseVector> {
+            match &self.0 {
+                Ok(()) => Ok(Default::default()),
+                Err(error) => Err(MinSyncError::Embedding(error.to_string())),
+            }
         }
     }
 
     #[tokio::test]
-    async fn test_check_lexical_only_skips_embedder_probe() {
+    async fn test_check_probes_the_sparse_encoder() {
+        let (dir, sync, _chunker, embedder, store) = fixture();
+        sync.init(false, "openai:text-embedding-3-small", "recursive")
+            .expect("init succeeds");
+        let minsync_dir = dir.path().join(".minsync");
+
+        let healthy = ProbeSparse(Ok(()));
+        let ok = check(&minsync_dir, &embedder, Some(&healthy), &store)
+            .await
+            .expect("check succeeds");
+        assert!(ok.sparse_ok && ok.all_passed, "{:?}", ok.errors);
+
+        let broken = ProbeSparse(Err(MinSyncError::Embedding("model gone".into())));
+        let bad = check(&minsync_dir, &embedder, Some(&broken), &store)
+            .await
+            .expect("check reports instead of failing");
+        assert!(!bad.sparse_ok);
+        assert!(bad.embedder_ok, "the dense probe is independent");
+        assert!(!bad.all_passed);
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.contains("sparse encoder") && e.contains("model gone")),
+            "{:?}",
+            bad.errors
+        );
+    }
+
+    struct SparseOnly;
+
+    #[async_trait::async_trait]
+    impl Embedder for SparseOnly {
+        fn id(&self) -> &str {
+            "none"
+        }
+
+        fn is_sparse_only(&self) -> bool {
+            true
+        }
+
+        async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            panic!("check must not probe a sparse-only embedder");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_check_sparse_only_skips_embedder_probe() {
         let (dir, sync, _chunker, _embedder, store) = fixture();
         sync.init(false, "none", "recursive")
             .expect("init succeeds");
 
-        let result = check(&dir.path().join(".minsync"), &LexicalOnly, &store)
+        let result = check(&dir.path().join(".minsync"), &SparseOnly, None, &store)
             .await
             .expect("check succeeds");
 
@@ -428,7 +506,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_verify_lexical_only_placeholder_vectors_are_not_flagged() {
+    async fn test_verify_sparse_only_placeholder_vectors_are_not_flagged() {
         let (dir, sync, chunker, _embedder, mut store) = fixture();
         std::fs::write(
             dir.path().join("a.txt"),
@@ -442,7 +520,7 @@ mod tests {
         .expect("write b");
         sync.init(false, "none", "recursive")
             .expect("init succeeds");
-        sync.sync(&chunker, &LexicalOnly, &mut store, true, false, false)
+        sync.sync(&chunker, &SparseOnly, &mut store, true, false, false)
             .await
             .expect("sync succeeds");
 
@@ -459,6 +537,50 @@ mod tests {
 
         assert!(result.embedding_integrity.flagged_pairs.is_empty());
         assert!(result.all_passed, "{:?}", result.basic_checks);
+    }
+
+    #[tokio::test]
+    async fn test_verify_sparse_only_skips_the_embedding_integrity_scan() {
+        let (dir, sync, chunker, _embedder, mut store) = fixture();
+        std::fs::write(dir.path().join("a.txt"), "alpha beta gamma").expect("write a");
+        sync.init(false, "none", "recursive")
+            .expect("init succeeds");
+        sync.sync(&chunker, &SparseOnly, &mut store, true, false, false)
+            .await
+            .expect("sync succeeds");
+        let state = crate::types::IndexState {
+            ann_indexed: false,
+            unindexed_rows: None,
+            sparse_indexed: false,
+            bm25_indexed: false,
+        };
+        let mut tracking_store = StateTrackingStore {
+            inner: store,
+            before_repair: state.clone(),
+            after_repair: state,
+            repaired: false,
+            full_scans: Default::default(),
+        };
+
+        let result = verify(
+            &dir.path().join(".minsync"),
+            dir.path(),
+            &chunker,
+            &mut tracking_store,
+            false,
+            None,
+        )
+        .await
+        .expect("verify succeeds");
+
+        assert!(result.all_passed, "{:?}", result.basic_checks);
+        assert_eq!(
+            tracking_store
+                .full_scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "placeholder vectors can not be compared, so verify must not read every row"
+        );
     }
 
     #[tokio::test]
@@ -553,20 +675,23 @@ mod tests {
             .expect("upsert stale doc");
 
         let before_repair = crate::types::IndexState {
-            fts_indexed: true,
             ann_indexed: true,
             unindexed_rows: Some(1),
+            sparse_indexed: false,
+            bm25_indexed: false,
         };
         let after_repair = crate::types::IndexState {
-            fts_indexed: true,
             ann_indexed: true,
             unindexed_rows: Some(0),
+            sparse_indexed: false,
+            bm25_indexed: false,
         };
         let mut tracking_store = StateTrackingStore {
             inner: store,
             before_repair: before_repair.clone(),
             after_repair: after_repair.clone(),
             repaired: false,
+            full_scans: Default::default(),
         };
 
         let result = verify(
@@ -582,5 +707,168 @@ mod tests {
 
         assert!(result.fixed);
         assert_eq!(result.index_state, Some(after_repair));
+    }
+
+    /// Deterministic xorshift values in [-1, 1).
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        }
+
+        fn vector(&mut self, dim: usize) -> Vec<f32> {
+            (0..dim).map(|_| self.next()).collect()
+        }
+    }
+
+    fn unit(mut v: Vec<f32>) -> Vec<f32> {
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        v
+    }
+
+    /// A unit vector at cosine `cos` from the unit vector `base`.
+    fn twin(base: &[f32], cos: f32, noise: &mut Noise) -> Vec<f32> {
+        let raw = noise.vector(base.len());
+        let along: f32 = raw.iter().zip(base).map(|(r, b)| r * b).sum();
+        let ortho = unit(raw.iter().zip(base).map(|(r, b)| r - along * b).collect());
+        let sin = (1.0 - cos * cos).sqrt();
+        base.iter()
+            .zip(&ortho)
+            .map(|(b, o)| cos * b + sin * o)
+            .collect()
+    }
+
+    fn chunk(id: &str, path: &str, text: &str, embedding: Vec<f32>) -> Document {
+        Document {
+            id: id.to_string(),
+            embedding,
+            text: text.to_string(),
+            source_id: "source".to_string(),
+            path: path.to_string(),
+            chunk_schema_id: "schema".to_string(),
+            chunk_type: "text".to_string(),
+            heading_path: String::new(),
+            content_hash: content_hash(text),
+            seen_token: "token".to_string(),
+        }
+    }
+
+    /// Every pair, compared the way verify did before #152.
+    fn all_pairs_oracle(store: &dyn VectorStore) -> Vec<EmbeddingIntegrityPair> {
+        let documents = store.documents().expect("documents");
+        let mut pairs = Vec::new();
+        for (index, left) in documents.iter().enumerate() {
+            for right in &documents[index + 1..] {
+                if cosine_similarity(&left.embedding, &right.embedding) >= 0.999
+                    && texts_differ_substantially(&left.text, &right.text)
+                {
+                    pairs.push(EmbeddingIntegrityPair {
+                        chunk_ids: vec![left.id.clone(), right.id.clone()],
+                        paths: vec![left.path.clone(), right.path.clone()],
+                    });
+                }
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn test_embedding_integrity_matches_all_pairs_oracle() {
+        let dim = 48;
+        let mut noise = Noise(0x152);
+        let mut store = InMemoryStore::new();
+        let mut docs = Vec::new();
+        for i in 0..600 {
+            let base = unit(noise.vector(dim));
+            let text = format!("chunk {i} alpha{i} beta{i} gamma{i}");
+            docs.push(chunk(
+                &format!("c{i:04}"),
+                &format!("f{i}.txt"),
+                &text,
+                base.clone(),
+            ));
+            match i % 6 {
+                // Above the threshold with unrelated text: flagged.
+                0 => docs.push(chunk(
+                    &format!("c{i:04}-hi"),
+                    &format!("g{i}.txt"),
+                    &format!("unrelated words for {i} delta{i}"),
+                    twin(&base, 0.9993, &mut noise),
+                )),
+                // Below the threshold: not flagged.
+                1 => docs.push(chunk(
+                    &format!("c{i:04}-lo"),
+                    &format!("g{i}.txt"),
+                    &format!("unrelated words for {i} delta{i}"),
+                    twin(&base, 0.998, &mut noise),
+                )),
+                // Same vector, same words in another case: not flagged.
+                2 => docs.push(chunk(
+                    &format!("c{i:04}-case"),
+                    &format!("g{i}.txt"),
+                    &text.to_uppercase(),
+                    base.clone(),
+                )),
+                // The same file twice plus a flagged twin: every copy pairs.
+                3 => {
+                    docs.push(chunk(
+                        &format!("c{i:04}-copy"),
+                        &format!("copy{i}.txt"),
+                        &text,
+                        base.clone(),
+                    ));
+                    docs.push(chunk(
+                        &format!("c{i:04}-hi"),
+                        &format!("g{i}.txt"),
+                        &format!("unrelated words for {i} delta{i}"),
+                        base.iter().map(|x| x * 3.0).collect(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        store.upsert(&docs).expect("upsert");
+
+        let expected = all_pairs_oracle(&store);
+        let result = check_embedding_integrity(&store).expect("integrity check");
+
+        assert_eq!(expected.len(), 100 + 2 * 100);
+        assert_eq!(result.flagged_pairs, expected);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn test_embedding_integrity_stops_at_the_report_cap() {
+        // An embedder that returns one vector for every text puts all
+        // n(n-1)/2 pairs over the threshold.
+        let rows = 200;
+        let mut store = InMemoryStore::new();
+        let docs: Vec<_> = (0..rows)
+            .map(|i| {
+                chunk(
+                    &format!("c{i:04}"),
+                    &format!("f{i}.txt"),
+                    &format!("text number {i} word{i}"),
+                    vec![0.5; 16],
+                )
+            })
+            .collect();
+        store.upsert(&docs).expect("upsert");
+
+        let result = check_embedding_integrity(&store).expect("integrity check");
+
+        assert!(rows * (rows - 1) / 2 > MAX_FLAGGED_PAIRS);
+        assert!(result.truncated);
+        assert_eq!(result.flagged_pairs.len(), MAX_FLAGGED_PAIRS);
+        let oracle = all_pairs_oracle(&store);
+        assert!(result
+            .flagged_pairs
+            .iter()
+            .all(|pair| oracle.contains(pair)));
     }
 }

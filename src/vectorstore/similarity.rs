@@ -1,16 +1,5 @@
-//! Shared vector-similarity and metadata-filter helpers.
-//!
-//! These were originally defined in the now-removed JSON vector store. The
-//! in-memory store (used for tests) still relies on a brute-force cosine scan,
-//! so the primitives live here as a backend-agnostic utility module.
-
 use crate::vectorstore::{Document, Filter};
 
-/// Cosine similarity between two equal-length vectors.
-///
-/// Returns `0.0` when the vectors differ in length, are empty, or either has a
-/// zero magnitude. Higher is more similar (matches the `VectorStore` query
-/// contract where larger scores rank first).
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -33,7 +22,6 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
-/// Evaluate a [`Filter`] against a document's string metadata fields.
 pub fn matches_filter(doc: &Document, filter: &Filter) -> bool {
     match filter {
         Filter::Eq(field, value) => {

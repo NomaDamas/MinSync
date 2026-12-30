@@ -1,22 +1,61 @@
 pub mod context_limit;
-pub mod deadline;
+pub mod multimodal;
 pub mod native;
 pub mod openai;
-mod qwen3;
 pub mod retry;
 pub mod served;
-pub mod session;
 pub mod tei;
 
 use crate::config::Config;
 use crate::error::{MinSyncError, Result};
 use async_trait::async_trait;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInput {
+    pub bytes: Vec<u8>,
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaInput {
+    pub kind: MediaKind,
+    pub bytes: Vec<u8>,
+    pub mime: Option<String>,
+}
+
 #[async_trait]
 pub trait Embedder: Send + Sync {
     fn id(&self) -> &str;
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+
+    fn supports_images(&self) -> bool {
+        false
+    }
+
+    async fn embed_images(&self, _images: &[ImageInput]) -> Result<Vec<Vec<f32>>> {
+        Err(MinSyncError::Embedding(format!(
+            "embedder `{}` does not support direct image embeddings",
+            self.id()
+        )))
+    }
+
+    fn supports_media(&self, _kind: MediaKind) -> bool {
+        false
+    }
+
+    async fn embed_media(&self, _media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        Err(MinSyncError::Embedding(format!(
+            "embedder `{}` does not support audio or video embeddings",
+            self.id()
+        )))
+    }
 
     async fn count_truncated(&self, _texts: &[String]) -> Result<usize> {
         Ok(0)
@@ -26,16 +65,10 @@ pub trait Embedder: Send + Sync {
         None
     }
 
-    /// True for the reserved `none` embedder of a BM25-only workspace. Sync
-    /// then stores a placeholder vector instead of calling [`Embedder::embed`],
-    /// and `check` has no model to probe.
-    fn is_lexical_only(&self) -> bool {
+    fn is_sparse_only(&self) -> bool {
         false
     }
 
-    /// True when re-running the same input on this embedder is guaranteed to
-    /// produce the same output (in-process inference on a fixed device). A
-    /// retry of an identical single-chunk request can then never help.
     fn is_deterministic(&self) -> bool {
         false
     }
@@ -53,10 +86,6 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-/// Defers provider construction until an embedding request is made.
-///
-/// Watch mode uses this only with `--watch-on-sync-error`, allowing the
-/// watcher to remain alive while credentials or a local backend recover.
 pub struct DeferredEmbedder {
     config: Config,
 }
@@ -67,26 +96,24 @@ impl DeferredEmbedder {
     }
 }
 
-/// The `none` embedder: BM25-only workspaces have no model. Sync and check
-/// bypass it via [`Embedder::is_lexical_only`]; any other use (vector or
-/// hybrid queries) fails with a pointer to `--mode bm25`.
-pub struct LexicalOnlyEmbedder;
+pub struct SparseOnlyEmbedder;
 
 #[async_trait]
-impl Embedder for LexicalOnlyEmbedder {
+impl Embedder for SparseOnlyEmbedder {
     fn id(&self) -> &str {
         crate::config::NONE_EMBEDDER_ID
     }
 
-    fn is_lexical_only(&self) -> bool {
+    fn is_sparse_only(&self) -> bool {
         true
     }
 
     async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Err(MinSyncError::Embedding(
-            "this workspace has no embedder (`embedder.id = \"none\"`), so it only supports \
-             BM25 search: use `--mode bm25`, or re-run `minsync init --force --embedder <id>` \
-             to enable vector search"
+            "this workspace has no dense embedder (`embedder.id = \"none\"`), so it only \
+             supports sparse or BM25 search: use `--mode sparse`, `--mode bm25`, or \
+             `--mode sparse-bm25`, or re-run `minsync init --force --embedder <id>` to \
+             enable vector search"
                 .to_string(),
         ))
     }
@@ -104,25 +131,60 @@ impl Embedder for DeferredEmbedder {
 
     fn is_deterministic(&self) -> bool {
         self.config.embedder.id.starts_with("native:")
+            || self.config.embedder.id.starts_with("native-multimodal:")
     }
 
-    fn is_lexical_only(&self) -> bool {
-        self.config.is_lexical_only()
+    fn is_sparse_only(&self) -> bool {
+        self.config.is_sparse_only()
+    }
+
+    fn supports_images(&self) -> bool {
+        self.config.embedder.id.starts_with("native-multimodal:")
+    }
+
+    fn supports_media(&self, kind: MediaKind) -> bool {
+        self.config.embedder.id.starts_with("native-multimodal:")
+            && multimodal::serves_media(&self.config.embedder, kind)
+    }
+
+    async fn embed_media(&self, media: &[MediaInput]) -> Result<Vec<Vec<f32>>> {
+        create_embedder(&self.config)?.embed_media(media).await
     }
 
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         create_embedder(&self.config)?.embed(texts).await
     }
+
+    async fn embed_images(&self, images: &[ImageInput]) -> Result<Vec<Vec<f32>>> {
+        create_embedder(&self.config)?.embed_images(images).await
+    }
 }
 
-/// Construct an [`Embedder`] implementation from the embedder id in `config`.
-///
-/// Returns [`MinSyncError::Config`] when the id has no known provider prefix.
+pub fn dense_max_length(config: &Config) -> Option<usize> {
+    let settings = &config.embedder;
+    let id = settings.id.as_str();
+    if config.is_sparse_only() {
+        None
+    } else if id.starts_with("native-multimodal:") {
+        Some(
+            settings
+                .max_length
+                .unwrap_or(multimodal::DEFAULT_MULTIMODAL_MAX_LENGTH),
+        )
+    } else if id.starts_with("native:") {
+        Some(settings.max_length.unwrap_or(native::DEFAULT_MAX_LENGTH))
+    } else if id.starts_with("openai:") || id.starts_with("tei:") {
+        context_limit::InputLimit::for_model(id, settings.max_length).max_length()
+    } else {
+        None
+    }
+}
+
 pub fn create_embedder(config: &Config) -> Result<Box<dyn Embedder>> {
     let settings = &config.embedder;
     let id = settings.id.as_str();
-    if config.is_lexical_only() {
-        return Ok(Box::new(LexicalOnlyEmbedder));
+    if config.is_sparse_only() {
+        return Ok(Box::new(SparseOnlyEmbedder));
     }
     let timeout = std::time::Duration::from_secs(settings.timeout_seconds);
     if id.starts_with("openai:") {
@@ -149,6 +211,16 @@ pub fn create_embedder(config: &Config) -> Result<Box<dyn Embedder>> {
             .with_truncate(settings.truncate)
             .with_max_length(settings.max_length);
         Ok(Box::new(embedder))
+    } else if id.starts_with("native-multimodal:") {
+        if served::server_disabled() {
+            Ok(Box::new(multimodal::NativeMultimodalEmbedder::from_config(
+                settings,
+            )?))
+        } else {
+            Ok(Box::new(multimodal::ServedMultimodalEmbedder::from_config(
+                settings,
+            )?))
+        }
     } else if id.starts_with("native:") {
         if served::server_disabled() {
             Ok(Box::new(native::NativeEmbedder::from_config(settings)?))
@@ -220,18 +292,18 @@ mod factory_tests {
     }
 
     #[tokio::test]
-    async fn test_create_embedder_none_is_lexical_only_and_refuses_to_embed() {
+    async fn test_create_embedder_none_is_sparse_only_and_refuses_to_embed() {
         let mut config = Config::default_for("12345678-1234-4234-9234-123456789abc");
         config.embedder.id = "none".to_string();
 
         let embedder = create_embedder(&config).expect("none needs no model or key");
-        assert!(embedder.is_lexical_only());
-        assert!(DeferredEmbedder::new(config.clone()).is_lexical_only());
+        assert!(embedder.is_sparse_only());
+        assert!(DeferredEmbedder::new(config.clone()).is_sparse_only());
         let message = embedder.embed_query("x").await.unwrap_err().to_string();
-        assert!(message.contains("--mode bm25"), "{message}");
+        assert!(message.contains("--mode sparse"), "{message}");
 
         config.embedder.id = "tei:foo".to_string();
-        assert!(!create_embedder(&config).unwrap().is_lexical_only());
+        assert!(!create_embedder(&config).unwrap().is_sparse_only());
     }
 
     #[test]

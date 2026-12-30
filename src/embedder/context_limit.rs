@@ -1,35 +1,8 @@
-//! Client-side context-length guard for remote embedders (`openai:`, `tei:`).
-//!
-//! The native embedder truncates at `max_length` with the model's own
-//! tokenizer. A remote embedder has none here, so a chunk that is longer than
-//! the model's context either fails with a 400 or is cut by the provider
-//! without being counted. This module cuts such inputs below the limit before
-//! they are sent, using an **upper bound** on the token count.
-
 use std::borrow::Cow;
 
-/// Share of the context an input may use. The estimate is already an upper
-/// bound; this adds room for special tokens, prefixes and tokenizers that
-/// split more finely than the ones the weights were measured on.
 const BUDGET_NUMERATOR: usize = 9;
 const BUDGET_DENOMINATOR: usize = 10;
 
-/// Upper-bound weight of one char, in half tokens.
-///
-/// Worst single-passage tokens per char, measured on MIRACL passages in 18
-/// languages with the tokenizers of the models in [`KNOWN_CONTEXT`] and of
-/// common remote ones:
-///
-/// | chars        | Qwen3 | XLM-R / bge-m3 | OpenAI cl100k | BERT (gte, bge-en) |
-/// |--------------|-------|----------------|---------------|--------------------|
-/// | ASCII        | 0.34  | 0.34           | 0.32          | 0.32               |
-/// | 2-byte (ar, ru, fa) | 0.69 | 0.50      | 0.83          | 0.90               |
-/// | 3-byte (ja, zh, ko, hi, bn, te, th) | 1.51 | 1.14 | 1.78 | 2.06 |
-///
-/// ASCII is weighted 0.5 (natural-language text; a base64 or hex blob can
-/// exceed it), 2-byte chars 1, and 3-byte chars 2, so the estimate stays an
-/// upper bound for those tokenizers with the 90% budget applied. The price is
-/// that CJK text on a 512-token model is cut well before the real limit.
 fn weight(ch: char) -> usize {
     match ch as u32 {
         0..=0x7f => 1,
@@ -38,17 +11,14 @@ fn weight(ch: char) -> usize {
     }
 }
 
-/// Upper bound on the tokens of `text`.
 pub fn estimate_tokens_upper(text: &str) -> usize {
     text.chars().map(weight).sum::<usize>().div_ceil(2)
 }
 
-/// Tokens an input may use for a model whose context is `max_length`.
 pub fn budget(max_length: usize) -> usize {
     (max_length * BUDGET_NUMERATOR / BUDGET_DENOMINATOR).max(1)
 }
 
-/// `text` cut at a char boundary so that its estimate fits `budget` tokens.
 pub fn truncate_to_budget(text: &str, budget: usize) -> Cow<'_, str> {
     if estimate_tokens_upper(text) <= budget {
         return Cow::Borrowed(text);
@@ -64,18 +34,8 @@ pub fn truncate_to_budget(text: &str, budget: usize) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
-/// Context length assumed for a model that is neither in the table nor given an
-/// explicit `max_length`: the largest context of a mainstream embedding model.
 pub const UNKNOWN_MODEL_MAX_LENGTH: usize = 8192;
 
-/// Documented context length (tokens) of well-known embedding models, matched
-/// on the model id without its provider scheme. The longest key that the id
-/// contains wins. An unknown model has no entry; `InputLimit` then assumes
-/// [`UNKNOWN_MODEL_MAX_LENGTH`].
-///
-/// Values are the models' published context lengths (the lower figure where
-/// two sources differ): OpenRouter's embeddings catalog for the hosted models
-/// and the Hugging Face `config.json` for Qwen3-Embedding.
 const KNOWN_CONTEXT: &[(&str, usize)] = &[
     ("text-embedding-3-small", 8191),
     ("text-embedding-3-large", 8191),
@@ -96,7 +56,6 @@ const KNOWN_CONTEXT: &[(&str, usize)] = &[
     ("bge-small-en", 512),
 ];
 
-/// Built-in context length for `model_id` (`openai:` / `tei:` prefix allowed).
 pub fn default_max_length(model_id: &str) -> Option<usize> {
     let id = model_id
         .split_once(':')
@@ -109,16 +68,12 @@ pub fn default_max_length(model_id: &str) -> Option<usize> {
         .map(|(_, length)| *length)
 }
 
-/// The context guard of one remote embedder: the model's `max_length` (explicit
-/// or from the table) and the cut applied before each request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InputLimit {
     max_length: Option<usize>,
 }
 
 impl InputLimit {
-    /// Limit for `model_id`: an explicit `max_length` wins over the table, and a
-    /// model in neither is assumed to hold [`UNKNOWN_MODEL_MAX_LENGTH`] tokens.
     pub fn for_model(model_id: &str, explicit: Option<usize>) -> Self {
         Self {
             max_length: Some(
@@ -133,8 +88,6 @@ impl InputLimit {
         self.max_length
     }
 
-    /// `text` (as it will be sent, prefix included) cut to the budget, or
-    /// untouched when there is no limit or it already fits.
     pub fn apply<'a>(&self, text: &'a str) -> Cow<'a, str> {
         match self.max_length {
             Some(max_length) => truncate_to_budget(text, budget(max_length)),
@@ -142,7 +95,6 @@ impl InputLimit {
         }
     }
 
-    /// Whether `text` (as it will be sent) has to be cut.
     pub fn needs_cut(&self, text: &str) -> bool {
         self.max_length
             .is_some_and(|max_length| estimate_tokens_upper(text) > budget(max_length))
@@ -179,8 +131,6 @@ mod tests {
 
     #[test]
     fn the_longest_matching_key_wins() {
-        // `bge-m3` (8192) and `e5-large` (512) both match; the longer key,
-        // `e5-large`, decides.
         assert_eq!(default_max_length("acme/bge-m3-e5-large"), Some(512));
         assert_eq!(
             default_max_length("intfloat/multilingual-e5-large"),
@@ -217,14 +167,11 @@ mod tests {
         let cut = truncate_to_budget(&text, 101);
         assert!(text.starts_with(cut.as_ref()));
         assert!(estimate_tokens_upper(&cut) <= 101);
-        // 4 half-tokens per char: 101 tokens fit 50 chars.
         assert_eq!(cut.chars().count(), 50);
     }
 
     #[test]
     fn the_estimate_is_an_upper_bound_on_the_measured_worst_ratios() {
-        // Worst single-passage tokens per char (see `weight`), over every
-        // tokenizer measured; the budget keeps 10% in reserve.
         let samples: [(&str, char, f64); 9] = [
             ("en", 'e', 0.34),
             ("ru (BERT)", 'д', 0.88),
@@ -249,7 +196,6 @@ mod tests {
 
     #[test]
     fn a_default_chunk_is_never_cut_on_a_32k_context_model() {
-        // max_chunk_size defaults to 4096 chars: even all-Telugu fits 32000.
         let text: String = std::iter::repeat_n('క', 4096).collect();
         assert!(estimate_tokens_upper(&text) <= budget(32_000));
     }

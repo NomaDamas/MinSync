@@ -20,6 +20,14 @@ pub struct Document {
     pub seen_token: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StoredEmbedding {
+    pub id: String,
+    pub path: String,
+    pub content_hash: String,
+    pub embedding: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentUpdate {
     pub id: String,
@@ -40,33 +48,60 @@ pub struct QueryHit {
 }
 
 #[derive(Debug, Clone)]
+pub struct SparseTarget {
+    pub id: String,
+    pub path: String,
+    pub content_hash: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredChunk {
+    pub doc: Document,
+    pub sparse: Option<(String, SparseVector)>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Filter {
     Eq(String, String),
     Neq(String, String),
-    /// Field equals any of the values; an empty list matches nothing.
     In(String, Vec<String>),
-    /// Field equals none of the values; an empty list matches everything.
     NotIn(String, Vec<String>),
     And(Vec<Filter>),
 }
 
 pub trait VectorStore: Send + Sync {
     fn upsert(&mut self, docs: &[Document]) -> Result<()>;
-    /// Insert documents whose ids the caller knows are NOT in the store
-    /// (e.g. just checked with [`VectorStore::existing_ids`]). Stores can
-    /// make this a plain append instead of a replace-or-insert. Inserting an
-    /// id that already exists is a caller bug; the default delegates to
-    /// [`VectorStore::upsert`], which stays correct either way.
     fn insert_new(&mut self, docs: &[Document]) -> Result<()> {
         self.upsert(docs)
     }
+    fn insert_new_owned(&mut self, docs: Vec<Document>) -> Result<()> {
+        self.insert_new(&docs)
+    }
+    fn insert_new_chunks(&mut self, chunks: Vec<StoredChunk>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::with_capacity(chunks.len());
+        let mut by_model: std::collections::BTreeMap<String, Vec<(String, SparseVector)>> =
+            std::collections::BTreeMap::new();
+        for chunk in chunks {
+            if let Some((model, vector)) = chunk.sparse {
+                by_model
+                    .entry(model)
+                    .or_default()
+                    .push((chunk.doc.id.clone(), vector));
+            }
+            docs.push(chunk.doc);
+        }
+        self.insert_new_owned(docs)?;
+        for (model, rows) in by_model {
+            self.set_sparse(&model, &rows)?;
+        }
+        Ok(())
+    }
     fn update(&mut self, updates: &[DocumentUpdate]) -> Result<()>;
     fn fetch(&self, ids: &[String]) -> Result<Vec<Document>>;
-    /// Return a stored embedding for each of `content_hashes` that already
-    /// exists in the store, keyed by content hash. Embeddings depend only on
-    /// chunk text (the embedder is fixed per collection), so sync reuses them
-    /// instead of re-embedding identical chunks found under other paths.
-    /// Stores that cannot look this up efficiently return an empty map.
     fn fetch_embeddings_by_content_hash(
         &self,
         _content_hashes: &[String],
@@ -76,21 +111,59 @@ pub trait VectorStore: Send + Sync {
     fn documents(&self) -> Result<Vec<Document>> {
         Ok(Vec::new())
     }
-    /// Which of `ids` are present. Stores should avoid materializing full
-    /// rows (vectors, text) for what is only an existence check.
+    fn embeddings(&self) -> Result<Vec<StoredEmbedding>> {
+        Ok(self
+            .documents()?
+            .into_iter()
+            .map(|doc| StoredEmbedding {
+                id: doc.id,
+                path: doc.path,
+                content_hash: doc.content_hash,
+                embedding: doc.embedding,
+            })
+            .collect())
+    }
+    fn scan_chunks(&self, after: Option<&str>, limit: usize) -> Result<Vec<StoredChunk>>;
     fn existing_ids(&self, ids: &[String]) -> Result<std::collections::HashSet<String>> {
         Ok(self.fetch(ids)?.into_iter().map(|doc| doc.id).collect())
     }
     fn delete_by_filter(&mut self, filter: &Filter) -> Result<usize>;
     fn query(&self, vector: &[f32], filter: Option<&Filter>, topk: usize) -> Result<Vec<QueryHit>>;
-    fn query_text(&self, text: &str, filter: Option<&Filter>, topk: usize)
-        -> Result<Vec<QueryHit>>;
+
+    fn rows_missing_sparse(
+        &self,
+        model: &str,
+        scope: Option<&Filter>,
+        limit: usize,
+    ) -> Result<Vec<SparseTarget>>;
+    fn count_missing_sparse(&self, model: &str) -> Result<usize>;
+    fn set_sparse(&mut self, model: &str, rows: &[(String, SparseVector)]) -> Result<()>;
+    fn fetch_sparse_by_content_hash(
+        &self,
+        model: &str,
+        content_hashes: &[String],
+    ) -> Result<std::collections::HashMap<String, SparseVector>>;
+    fn query_sparse(
+        &self,
+        model: &str,
+        vector: &SparseVector,
+        filter: Option<&Filter>,
+        topk: usize,
+    ) -> Result<Vec<QueryHit>>;
+    fn query_bm25(
+        &self,
+        query: &str,
+        language: &str,
+        filter: Option<&Filter>,
+        topk: usize,
+    ) -> Result<Vec<QueryHit>> {
+        let _ = (query, language, filter, topk);
+        Ok(Vec::new())
+    }
     fn flush(&mut self) -> Result<()>;
-    /// Cheap mid-sync maintenance so a long run that is killed leaves a
-    /// store that is still fast to reopen: compact once fragments pile up
-    /// and prune old versions. Unlike [`VectorStore::flush`] it never
-    /// retrains or rebuilds search indexes. Stores with nothing to maintain
-    /// keep the default no-op.
+    fn optimize(&mut self) -> Result<()> {
+        self.flush()
+    }
     fn checkpoint(&mut self) -> Result<()> {
         Ok(())
     }
@@ -103,23 +176,42 @@ pub trait VectorStore: Send + Sync {
 
 use crate::config::Config;
 use crate::error::MinSyncError;
+use crate::sparse::SparseVector;
 use std::path::Path;
 
-/// Construct a [`VectorStore`] implementation from the vectorstore id in `config`.
-///
-/// Returns [`MinSyncError::Config`] when the id is unknown.
 pub fn create_vectorstore(config: &Config, store_path: &Path) -> Result<Box<dyn VectorStore>> {
     create_vectorstore_with_mode(config, store_path, false)
 }
 
-/// Construct a read-only [`VectorStore`] for querying. Unlike
-/// [`create_vectorstore`], this never creates the table or migrates its
-/// schema, so it is safe to use without the writer lock while a sync runs.
 pub fn create_vectorstore_readonly(
     config: &Config,
     store_path: &Path,
 ) -> Result<Box<dyn VectorStore>> {
     create_vectorstore_with_mode(config, store_path, true)
+}
+
+pub fn create_vectorstore_readonly_with_dimension(
+    config: &Config,
+    store_path: &Path,
+    dimension: usize,
+) -> Result<Box<dyn VectorStore>> {
+    match config.vectorstore.id.as_str() {
+        "lancedb" => {
+            let mut indexing =
+                lancedb_store::IndexingConfig::from_options(Some(&config.vectorstore.options))?;
+            indexing.bm25_inverted_index = indexing.bm25_inverted_index && config.bm25.enabled;
+            indexing.bm25_language = config.bm25.language.clone();
+            if dimension == crate::config::SPARSE_ONLY_DIMENSION {
+                indexing.build_ann_index = false;
+            }
+            Ok(Box::new(lancedb_store::LanceDbStore::open_readonly(
+                store_path, dimension, indexing,
+            )?))
+        }
+        other => Err(MinSyncError::Config(format!(
+            "unknown vectorstore id: {other}"
+        ))),
+    }
 }
 
 fn create_vectorstore_with_mode(
@@ -131,28 +223,18 @@ fn create_vectorstore_with_mode(
         "lancedb" => {
             let options = Some(&config.vectorstore.options);
             let mut indexing = lancedb_store::IndexingConfig::from_options(options)?;
-            let dimension = if config.is_lexical_only() {
-                // Vectors are placeholders: pin the width so a stale
-                // `dimension` option cannot reject them, and skip ANN.
+            indexing.bm25_inverted_index = indexing.bm25_inverted_index && config.bm25.enabled;
+            indexing.bm25_language = config.bm25.language.clone();
+            let dimension = if config.is_sparse_only() {
                 indexing.build_ann_index = false;
-                crate::config::LEXICAL_ONLY_DIMENSION
+                crate::config::SPARSE_ONLY_DIMENSION
             } else {
                 lancedb_store::LanceDbStore::dimension_from_options(options)?
             };
             let store = if read_only {
-                lancedb_store::LanceDbStore::open_readonly(
-                    store_path,
-                    dimension,
-                    indexing,
-                    &config.lexical.language,
-                )?
+                lancedb_store::LanceDbStore::open_readonly(store_path, dimension, indexing)?
             } else {
-                lancedb_store::LanceDbStore::open_with_language(
-                    store_path,
-                    dimension,
-                    indexing,
-                    &config.lexical.language,
-                )?
+                lancedb_store::LanceDbStore::open_with_indexing(store_path, dimension, indexing)?
             };
             Ok(Box::new(store))
         }
@@ -180,11 +262,10 @@ mod factory_tests {
     }
 
     #[test]
-    fn test_create_vectorstore_lexical_only_ignores_dimension_and_skips_ann() {
+    fn test_create_vectorstore_sparse_only_ignores_dimension_and_skips_ann() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let mut config = Config::default_for("12345678-1234-4234-9234-123456789abc");
         config.embedder.id = "none".to_string();
-        // A stale dimension (e.g. left over from `init --force`) must not matter.
         let mut table = toml::value::Table::new();
         table.insert("dimension".into(), toml::Value::Integer(1024));
         table.insert("index_build_threshold".into(), toml::Value::Integer(1));
@@ -194,7 +275,7 @@ mod factory_tests {
         let docs: Vec<Document> = (0..4)
             .map(|i| Document {
                 id: format!("id-{i}"),
-                embedding: vec![0.0; crate::config::LEXICAL_ONLY_DIMENSION],
+                embedding: vec![0.0; crate::config::SPARSE_ONLY_DIMENSION],
                 text: format!("lexical row {i}"),
                 source_id: "s".to_string(),
                 path: format!("{i}.txt"),
@@ -209,9 +290,8 @@ mod factory_tests {
         store.flush().expect("flush must not build an ANN index");
 
         let state = store.index_state().expect("state").expect("lancedb state");
-        assert!(state.fts_indexed);
         assert!(!state.ann_indexed);
-        assert_eq!(store.query_text("row", None, 10).expect("bm25").len(), 4);
+        assert_eq!(store.doc_count(), 4);
     }
 
     #[test]

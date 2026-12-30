@@ -1,3 +1,4 @@
+use crate::embedder_identity::EmbedderIdentity;
 use crate::error::{LockHolder, MinSyncError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,13 +14,13 @@ pub struct Cursor {
     pub manifest_hash: String,
     pub chunk_schema_id: String,
     pub embedder_id: String,
+    #[serde(default)]
+    pub embedder: Option<EmbedderIdentity>,
     pub collection_path: String,
-    #[serde(default = "default_lexical_language")]
-    pub lexical_language: String,
-}
-
-fn default_lexical_language() -> String {
-    "simple".to_string()
+    #[serde(default)]
+    pub sparse_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25_language: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,6 +46,19 @@ impl Cursor {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         atomic_write_json(self, path)
+    }
+
+    pub fn embedder_difference(&self, wanted: &EmbedderIdentity) -> Option<String> {
+        match &self.embedder {
+            Some(stored) => stored.difference(wanted),
+            None => {
+                let stored = ["native:", "tei:", "openai:"]
+                    .iter()
+                    .find_map(|provider| self.embedder_id.strip_prefix(provider))
+                    .unwrap_or(&self.embedder_id);
+                (stored != wanted.model).then(|| format!("model {stored} -> {}", wanted.model))
+            }
+        }
     }
 }
 
@@ -84,26 +98,13 @@ impl Transaction {
     }
 }
 
-/// How long a bounded wait sleeps between lock attempts.
 const LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl FileLock {
-    /// Acquire exclusive lock. If wait=false and lock held, return LockFailed error.
     pub fn acquire(path: &Path, wait: bool) -> Result<Self> {
         Self::acquire_with_timeout(path, wait, None)
     }
 
-    /// Acquire the exclusive lock.
-    ///
-    /// - `wait == false`: fail at once with [`MinSyncError::LockFailed`] when
-    ///   the lock is held.
-    /// - `wait == true`, `timeout == None`: block until the lock is free.
-    /// - `wait == true`, `timeout == Some(d)`: retry for up to `d`, then fail
-    ///   with the same `LockFailed`.
-    ///
-    /// `LockFailed` carries the holder (pid, start time, command) read back
-    /// from the lock file. The lock file holds this process's [`LockHolder`]
-    /// as JSON while the lock is held.
     pub fn acquire_with_timeout(
         path: &Path,
         wait: bool,
@@ -155,8 +156,6 @@ impl FileLock {
     }
 }
 
-/// Parse lock file content: the JSON [`LockHolder`] written by this version,
-/// or a bare pid written by MinSync <= 0.5.1. Anything else yields `None`.
 pub fn parse_lock_holder(content: &str) -> Option<LockHolder> {
     let content = content.trim();
     if content.is_empty() {
@@ -171,16 +170,12 @@ pub fn parse_lock_holder(content: &str) -> Option<LockHolder> {
     })
 }
 
-/// Best-effort read of who holds the lock at `path`; `None` when the file is
-/// missing, unreadable (e.g. mandatory locking) or not yet written.
 pub fn read_lock_holder(path: &Path) -> Option<LockHolder> {
     fs::read_to_string(path)
         .ok()
         .and_then(|content| parse_lock_holder(&content))
 }
 
-/// The running command line with the program reduced to its file name,
-/// e.g. `minsync sync --full`.
 fn current_command() -> Option<String> {
     let mut args = std::env::args();
     let program = args.next()?;
@@ -231,8 +226,10 @@ mod tests {
             manifest_hash: "sha256:abc".to_string(),
             chunk_schema_id: "schema-1".to_string(),
             embedder_id: "embedder-1".to_string(),
+            embedder: None,
             collection_path: ".minsync/collection".to_string(),
-            lexical_language: "simple".to_string(),
+            sparse_id: Some("nlpai-lab/KURE-Sparse-nano".to_string()),
+            bm25_language: Some("multilingual".to_string()),
         }
     }
 
@@ -246,6 +243,24 @@ mod tests {
         let loaded = Cursor::load(&path).expect("load cursor");
 
         assert_eq!(cursor, loaded);
+    }
+
+    #[test]
+    fn test_cursor_from_the_bm25_era_loads_without_a_sparse_model() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("cursor.json");
+        std::fs::write(
+            &path,
+            r#"{"source_id":"s","last_synced_at":"2026-05-28T00:00:00Z","manifest_hash":"sha256:abc",
+               "chunk_schema_id":"recursive","embedder_id":"e","collection_path":"store",
+               "lexical_language":"ko"}"#,
+        )
+        .expect("write legacy cursor");
+
+        let loaded = Cursor::load(&path).expect("legacy cursor loads");
+
+        assert_eq!(loaded.sparse_id, None);
+        assert_eq!(loaded.embedder_id, "e");
     }
 
     #[test]

@@ -17,8 +17,6 @@ pub struct SyncResult {
     pub chunks_truncated: usize,
     pub dry_run: bool,
     pub already_up_to_date: bool,
-    /// True when this run performed the initial full sync because no
-    /// cursor.json existed (machine-readable readiness state).
     pub initial_sync: bool,
     pub files_processed_paths: Vec<String>,
     pub files_added: usize,
@@ -27,34 +25,34 @@ pub struct SyncResult {
     pub elapsed_seconds: f64,
     pub embedding_api_calls: usize,
     pub embedded_texts: usize,
-    /// New chunks whose vector was reused from an identical chunk (same
-    /// content hash) instead of being embedded again.
     #[serde(default)]
     pub embeddings_reused: usize,
+    #[serde(default)]
+    pub sparse_encoded: usize,
+    #[serde(default)]
+    pub sparse_reused: usize,
+    #[serde(default)]
+    pub reembedded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_reembed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<crate::embedder_identity::EmbedderIdentity>,
+    #[serde(default)]
+    pub resuming: bool,
     pub estimated_tokens: usize,
     pub files_checked: usize,
     pub freshness_check_only: bool,
     pub query_ready: bool,
-    /// Files skipped because an interrupted earlier run had already
-    /// committed them (crash resume). NOT included in `files_processed`.
     #[serde(default)]
     pub files_resumed: usize,
-    /// Entries the manifest scan could not inspect (unreadable directory,
-    /// I/O error, size guard, ...). Their previously indexed chunks are kept untouched.
     #[serde(default)]
     pub scan_errors: Vec<crate::manifest::ScanError>,
-    /// Files that could not be indexed (size guard, unreadable, unparseable,
-    /// embed or store failure) and were skipped when `[sync] on_file_error = "skip"`.
-    /// They are retried by the next sync.
     #[serde(default)]
     pub files_failed: Vec<FileFailure>,
-    /// True iff `files_failed` is non-empty: the run completed but skipped
-    /// files. The CLI exits with a distinct code for it.
     #[serde(default)]
     pub partial: bool,
 }
 
-/// Pipeline stage that failed for one file.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStage {
@@ -64,6 +62,7 @@ pub enum FileStage {
     Truncate,
     Embed,
     Store,
+    Sparse,
 }
 
 impl std::fmt::Display for FileStage {
@@ -75,12 +74,11 @@ impl std::fmt::Display for FileStage {
             Self::Truncate => "truncate",
             Self::Embed => "embed",
             Self::Store => "store",
+            Self::Sparse => "sparse",
         })
     }
 }
 
-/// One skipped file: where it failed and why. `error` is the bare error
-/// text; the path is its own field.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileFailure {
     pub path: String,
@@ -102,16 +100,27 @@ pub struct QueryResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vector_rank: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bm25_rank: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sparse_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bm25_score: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_state: Option<IndexState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IndexState {
-    pub fts_indexed: bool,
     pub ann_indexed: bool,
     pub unindexed_rows: Option<usize>,
+    #[serde(default)]
+    pub sparse_indexed: bool,
+    #[serde(default)]
+    pub bm25_indexed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,6 +146,8 @@ pub enum SyncState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckResult {
     pub embedder_ok: bool,
+    #[serde(default)]
+    pub sparse_ok: bool,
     pub vectorstore_ok: bool,
     pub all_passed: bool,
     pub errors: Vec<String>,
@@ -152,9 +163,14 @@ pub struct VerifyResult {
     pub index_state: Option<IndexState>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EmbeddingIntegrityResult {
     pub flagged_pairs: Vec<EmbeddingIntegrityPair>,
+    /// More pairs exist than `flagged_pairs` lists: the report stops at a
+    /// fixed number so an embedder that returns one vector for everything
+    /// still finishes.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

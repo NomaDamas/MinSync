@@ -1,6 +1,6 @@
 {
   "name": "@nomadamas/minsync-native",
-  "version": "0.5.1",
+  "version": "0.8.5",
   "description": "MinSync's native embedder (Qwen3 on candle, Metal on macOS) as an in-process Node-API addon",
   "license": "MIT",
   "repository": {
@@ -31,7 +31,6 @@
   "scripts": {
     "build": "napi build --platform --release --js binding.js --dts binding.d.ts",
     "artifacts": "napi artifacts",
-    "prepublishOnly": "napi pre-publish -t npm",
     "test": "node --test \"__test__/*.test.mjs\""
   },
   "devDependencies": {

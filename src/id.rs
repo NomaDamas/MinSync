@@ -1,7 +1,5 @@
 use sha2::{Digest, Sha256};
 
-/// Compute deterministic document ID.
-/// Formula: sha256(source_id \0 path \0 chunk_schema_id \0 chunk_type \0 content_hash \0 dup_index)
 pub fn compute_doc_id(
     source_id: &str,
     path: &str,
@@ -26,17 +24,12 @@ pub fn compute_doc_id(
     hex::encode(hasher.finalize())
 }
 
-/// Compute content hash of text.
 pub fn content_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
 }
 
-/// Derive `(doc_id, content_hash)` for each chunk of a file, assigning
-/// duplicate indices to chunks with identical content hash + heading path.
-/// Sync (doc building) and verify (expected-id sampling) must agree on this
-/// derivation, so both call here.
 pub fn doc_ids_for_chunks(
     source_id: &str,
     path: &str,

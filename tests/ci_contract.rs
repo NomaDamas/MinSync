@@ -15,11 +15,11 @@ fn ci_workflow_defines_required_multi_os_validation() {
         "ubuntu-latest",
         "macos-latest",
         "windows-latest",
-        "1.91",
+        "1.95.0",
         "arduino/setup-protoc@v3",
         "repo-token: ${{ github.token }}",
         "cargo fmt --all -- --check",
-        "cargo clippy --all-targets --all-features -- -D warnings",
+        "cargo clippy --all-targets -- -D warnings",
         "cargo test",
         "cargo build --release",
         "Swatinem/rust-cache@v2",
@@ -34,7 +34,7 @@ fn ci_workflow_defines_required_multi_os_validation() {
         .find("arduino/setup-protoc@v3")
         .expect("expected workflow to define setup-protoc");
     let clippy_step = workflow
-        .find("cargo clippy --all-targets --all-features -- -D warnings")
+        .find("cargo clippy --all-targets -- -D warnings")
         .expect("expected workflow to define clippy");
     assert!(
         protoc_step < clippy_step,
@@ -77,7 +77,7 @@ fn readme_documents_supported_ci_assumptions() {
         "Ubuntu",
         "macOS",
         "Windows",
-        "Rust 1.91",
+        "Rust 1.95",
         "rustup",
         "C compiler",
         "setup-protoc",
@@ -223,7 +223,8 @@ fn release_workflow_smokes_windows_cli_contract() {
     for needle in [
         "Smoke test Windows CLI contract",
         "matrix.target == 'x86_64-pc-windows-msvc'",
-        "init --language simple --help",
+        "init --help",
+        "--embedder",
         "query alpha --mode $mode --help",
         "query alpha --mode nope",
         "possible values",
@@ -231,6 +232,37 @@ fn release_workflow_smokes_windows_cli_contract() {
         assert!(
             workflow.contains(needle),
             "expected Windows release smoke test to contain {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn release_profile_strips_binaries() {
+    let manifest = read_file("Cargo.toml").replace("\r\n", "\n");
+
+    assert!(
+        manifest.contains("[profile.release]\nstrip = true"),
+        "expected Cargo.toml release profile to enable strip = true"
+    );
+}
+
+#[test]
+fn release_workflow_builds_linux_x86_64_and_aarch64_on_jammy_glibc_baseline() {
+    let workflow = read_file(".github/workflows/release.yml");
+
+    for needle in [
+        "build-linux:",
+        "image: buildpack-deps:jammy",
+        "target: x86_64-unknown-linux-gnu",
+        "target: aarch64-unknown-linux-gnu",
+        "os: ubuntu-24.04",
+        "os: ubuntu-24.04-arm",
+        "dpkg --compare-versions \"$MAX_GLIBC\" le \"2.35\"",
+        "needs: [build, build-linux]",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "expected Linux release workflow to contain {needle:?}"
         );
     }
 }

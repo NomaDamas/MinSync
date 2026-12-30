@@ -1,24 +1,3 @@
-//! File-watching incremental indexing.
-//!
-//! Watches the project tree with `notify-debouncer-full` (0.8.0-rc.2) and,
-//! whenever a non-internal path changes, re-runs the existing incremental
-//! [`MinSync::sync`] pipeline. The watcher never builds its own indexing path —
-//! it merely decides *when* to ask `sync()` to re-diff the manifest.
-//!
-//! ## notify-debouncer-full 0.8.0-rc.2 API used
-//!
-//! - [`new_debouncer`]`(timeout: Duration, tick_rate: Option<Duration>, handler) ->
-//!   Result<Debouncer<RecommendedWatcher, RecommendedCache>, notify::Error>`
-//! - [`tokio::sync::mpsc::UnboundedSender<DebounceEventResult>`] implements
-//!   `DebounceEventHandler` (enabled by the crate's `tokio` feature), so the
-//!   sender is passed directly as the handler.
-//! - `DebounceEventResult = Result<Vec<DebouncedEvent>, Vec<notify::Error>>`.
-//! - `DebouncedEvent` derefs to `notify::Event`, exposing `.paths: Vec<PathBuf>`
-//!   and `.need_rescan() -> bool`.
-//! - `RecursiveMode` is re-exported at `notify_debouncer_full::notify::RecursiveMode`.
-//! - `Debouncer::watch(path, RecursiveMode::Recursive) -> notify::Result<()>`.
-//! - The `Debouncer` stops its background thread on drop (`Drop` impl).
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,21 +6,17 @@ use notify_debouncer_full::notify::RecursiveMode;
 use notify_debouncer_full::DebounceEventResult;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
 use crate::chunker::Chunker;
 use crate::embedder::Embedder;
 use crate::error::{MinSyncError, Result};
+use crate::sparse::SparseEncoder;
 use crate::sync::MinSync;
 use crate::vectorstore::VectorStore;
 
-/// Decide whether a changed path should trigger indexing.
-///
-/// Pure function (no I/O):
-/// - returns `false` if `path` is inside `minsync_dir`,
-/// - returns `false` if any path component equals `.git`,
-/// - returns `true` otherwise.
 pub fn should_index(path: &Path, minsync_dir: &Path) -> bool {
     if path.starts_with(minsync_dir) {
         return false;
@@ -65,6 +40,7 @@ pub enum WatchStartupStatus {
 }
 
 pub struct WatchControl {
+    pub sparse: Option<Arc<dyn SparseEncoder>>,
     pub startup: WatchStartup,
     pub progress: Option<mpsc::UnboundedSender<crate::types::SyncResult>>,
     pub startup_status: Option<mpsc::UnboundedSender<WatchStartupStatus>>,
@@ -72,28 +48,25 @@ pub struct WatchControl {
 }
 
 struct WatchRuntime {
+    sparse: Option<Arc<dyn SparseEncoder>>,
     startup: WatchStartup,
     progress: Option<mpsc::UnboundedSender<crate::types::SyncResult>>,
     startup_status: Option<mpsc::UnboundedSender<WatchStartupStatus>>,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
-/// Run the file-watch loop until Ctrl-C.
-///
-/// On any non-internal path change (or a debouncer rescan signal), this
-/// re-runs [`MinSync::sync`] incrementally. The store borrow is held across the
-/// loop and `sync()` is called sequentially, so the `&mut dyn VectorStore`
-/// never overlaps an await of itself.
 pub async fn run(
     root: PathBuf,
     chunker: &dyn Chunker,
     embedder: &dyn Embedder,
+    sparse: Option<Arc<dyn SparseEncoder>>,
     store: &mut dyn VectorStore,
     debounce_ms: Option<u64>,
     startup: WatchStartup,
 ) -> Result<()> {
     let _lock = crate::state::FileLock::acquire(&root.join(".minsync/lock"), false)?;
     let runtime = WatchRuntime {
+        sparse,
         startup,
         progress: None,
         startup_status: None,
@@ -108,11 +81,13 @@ pub(crate) async fn run_locked(
     root: PathBuf,
     chunker: &dyn Chunker,
     embedder: &dyn Embedder,
+    sparse: Option<Arc<dyn SparseEncoder>>,
     store: &mut dyn VectorStore,
     debounce_ms: Option<u64>,
     startup: WatchStartup,
 ) -> Result<()> {
     let runtime = WatchRuntime {
+        sparse,
         startup,
         progress: None,
         startup_status: None,
@@ -133,6 +108,7 @@ pub async fn run_with_shutdown(
 ) -> Result<()> {
     let _lock = crate::state::FileLock::acquire(&root.join(".minsync/lock"), false)?;
     let runtime = WatchRuntime {
+        sparse: control.sparse,
         startup: control.startup,
         progress: control.progress,
         startup_status: control.startup_status,
@@ -168,7 +144,10 @@ async fn run_inner(
 
     tracing::info!("Watching {} for indexable changes", root.display());
 
-    let sync = MinSync::new(root.clone());
+    let sync = match runtime.sparse.clone() {
+        Some(encoder) => MinSync::new(root.clone()).with_sparse_encoder(encoder),
+        None => MinSync::new(root.clone()),
+    };
 
     let initial = run_sync(&sync, chunker, embedder, store, lock_held).await;
     if let Ok(result) = initial.as_ref() {
@@ -238,7 +217,6 @@ async fn run_inner(
     Ok(())
 }
 
-/// Run one incremental sync and log the outcome.
 async fn run_sync(
     sync: &MinSync,
     chunker: &dyn Chunker,

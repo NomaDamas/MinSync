@@ -1,5 +1,3 @@
-//! Sync state reporting for `minsync status`.
-
 use crate::config::Config;
 use crate::error::{MinSyncError, Result};
 use crate::manifest::Manifest;
@@ -18,7 +16,12 @@ pub async fn status(minsync_dir: &Path) -> Result<StatusResult> {
     let txn_path = minsync_dir.join("txn.json");
 
     if !cursor_path.exists() {
-        return Ok(status_result(&config, None, SyncState::NotSynced, None));
+        let state = if txn_path.exists() {
+            SyncState::Interrupted
+        } else {
+            SyncState::NotSynced
+        };
+        return Ok(status_result(&config, None, state, None));
     }
 
     let cursor = Cursor::load(&cursor_path)?;
@@ -66,8 +69,6 @@ fn status_result(
 
 fn load_or_scan_manifest(minsync_dir: &Path, config: &Config) -> Result<Manifest> {
     if let Some(root) = minsync_dir.parent() {
-        // Carry entries the scan cannot inspect, as `sync` does, so status
-        // agrees with the cursor hash while an unreadable path exists.
         let stored = Manifest::load(&minsync_dir.join("manifest.json")).ok();
         let (manifest, _, _) = Manifest::scan_keeping_unknown_with_max_file_bytes(
             root,

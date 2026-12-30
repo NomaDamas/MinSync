@@ -1,3 +1,5 @@
+mod common;
+
 use assert_cmd::Command;
 use minsync::chunker::create_chunker;
 use minsync::config::Config;
@@ -6,93 +8,149 @@ use minsync::vectorstore::lancedb_store::LanceDbStore;
 use minsync::vectorstore::{Document, VectorStore};
 
 #[test]
-fn bm25_cli_queries_live_lancedb_without_embedder_credentials() {
+fn sparse_cli_queries_live_lancedb_without_embedder_credentials() {
     let root = tempfile::tempdir().expect("create workspace");
     let minsync_dir = root.path().join(".minsync");
     std::fs::create_dir_all(&minsync_dir).expect("create state directory");
 
-    let source_id = "source-live-bm25";
+    let source_id = "source-live-sparse";
     let mut config = Config::default_for(source_id);
+    // A dense embedder that would need an API key: sparse search must never touch it.
     config.embedder.id = "openai:text-embedding-3-small".to_string();
-    config.lexical.language = "ko".to_string();
+    common::use_tiny_sparse(&mut config);
     let mut options = toml::value::Table::new();
     options.insert("dimension".into(), toml::Value::Integer(4));
     config.vectorstore.options = toml::Value::Table(options);
     config
         .save(&minsync_dir.join("config.toml"))
         .expect("save config");
+    let model = common::tiny_model_id();
     Cursor {
         source_id: source_id.to_string(),
         last_synced_at: "2026-08-24T00:00:00Z".to_string(),
         manifest_hash: "sha256:live".to_string(),
         chunk_schema_id: "recursive".to_string(),
         embedder_id: config.embedder.id.clone(),
+        embedder: None,
         collection_path: config.collection.path.clone(),
-        lexical_language: config.lexical.language.clone(),
+        sparse_id: Some(model.clone()),
+        bm25_language: Some("multilingual".to_string()),
     }
     .save(&minsync_dir.join("cursor.json"))
     .expect("save cursor");
 
+    let texts = ["w1 w2 w3 w4", "w20 w21 w22"];
+    let vectors = common::encode_with_tiny(&texts, false);
     let store_path = minsync_dir.join(&config.collection.path);
-    let mut store = LanceDbStore::open_with_language(&store_path, 4, Default::default(), "ko")
-        .expect("open Korean LanceDB");
-    store
-        .upsert(&[Document {
-            id: "shared-chunk-id".to_string(),
+    let mut store =
+        LanceDbStore::open_with_indexing(&store_path, 4, Default::default()).expect("open LanceDB");
+    let docs: Vec<Document> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Document {
+            id: format!("chunk-{i}"),
             embedding: vec![1.0, 0.0, 0.0, 0.0],
-            text: "오늘저녁먹음".to_string(),
+            text: text.to_string(),
             source_id: source_id.to_string(),
-            path: "policy.md".to_string(),
+            path: format!("doc-{i}.md"),
             chunk_schema_id: "recursive".to_string(),
             chunk_type: "text".to_string(),
-            heading_path: "저녁 식사".to_string(),
-            content_hash: "sha256:chunk".to_string(),
+            heading_path: format!("heading {i}"),
+            content_hash: format!("sha256:chunk-{i}"),
             seen_token: "live".to_string(),
-        }])
-        .expect("upsert shared chunk");
-    store.flush().expect("build BM25 index");
+        })
+        .collect();
+    store.upsert(&docs).expect("upsert chunks");
+    let rows: Vec<(String, minsync::sparse::SparseVector)> = docs
+        .iter()
+        .zip(vectors.iter().cloned())
+        .map(|(doc, vector)| (doc.id.clone(), vector))
+        .collect();
+    store.set_sparse(&model, &rows).expect("set sparse vectors");
+    store.flush().expect("flush");
     drop(store);
 
     let output = Command::cargo_bin("minsync")
         .expect("find minsync binary")
         .current_dir(root.path())
         .env_remove("OPENAI_API_KEY")
-        .args(["--format", "json", "query", "저녁", "--mode", "bm25"])
+        .env("MINSYNC_SERVER", "off")
+        .args(["--format", "json", "query", "w1 w2 w3", "--mode", "sparse"])
         .output()
-        .expect("run BM25 CLI");
+        .expect("run sparse CLI");
 
     assert!(
         output.status.success(),
-        "BM25 CLI failed: {}",
+        "sparse CLI failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let results: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("parse JSON results");
-    assert_eq!(results[0]["doc_id"], "shared-chunk-id");
-    assert_eq!(results[0]["path"], "policy.md");
-    assert_eq!(results[0]["mode"], "bm25");
-    assert_eq!(results[0]["bm25_rank"], 1);
+    assert_eq!(results[0]["doc_id"], "chunk-0");
+    assert_eq!(results[0]["path"], "doc-0.md");
+    assert_eq!(results[0]["heading_path"], "heading 0");
+    assert_eq!(results[0]["mode"], "sparse");
+    assert_eq!(results[0]["sparse_rank"], 1);
     assert!(results[0].get("vector_rank").is_none());
     assert!(
         String::from_utf8_lossy(&output.stderr).is_empty(),
-        "BM25 mode must not attempt an embedding request; stderr={:?}",
+        "sparse mode must not attempt an embedding request; stderr={:?}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
 
 #[test]
-fn init_cli_persists_multilingual_language_option() {
+fn sparse_query_on_an_index_from_another_model_fails_naming_the_fix() {
     let root = tempfile::tempdir().expect("create workspace");
-    Command::cargo_bin("minsync")
-        .expect("find minsync binary")
-        .current_dir(root.path())
-        .args(["init", "--language", "multilingual"])
-        .assert()
-        .success();
+    let minsync_dir = root.path().join(".minsync");
+    std::fs::create_dir_all(&minsync_dir).expect("create state directory");
+    let mut config = Config::default_for("source-stale");
+    common::use_tiny_sparse(&mut config);
+    let mut options = toml::value::Table::new();
+    options.insert("dimension".into(), toml::Value::Integer(4));
+    config.vectorstore.options = toml::Value::Table(options);
+    config
+        .save(&minsync_dir.join("config.toml"))
+        .expect("save config");
+    // The last sync encoded with some other model (or none: a BM25-era cursor).
+    for sparse_id in [Some("someone/else".to_string()), None] {
+        Cursor {
+            source_id: "source-stale".to_string(),
+            last_synced_at: "2026-08-24T00:00:00Z".to_string(),
+            manifest_hash: "sha256:live".to_string(),
+            chunk_schema_id: "recursive".to_string(),
+            embedder_id: config.embedder.id.clone(),
+            embedder: None,
+            collection_path: config.collection.path.clone(),
+            sparse_id,
+            bm25_language: None,
+        }
+        .save(&minsync_dir.join("cursor.json"))
+        .expect("save cursor");
+        let mut store = LanceDbStore::open_with_indexing(
+            &minsync_dir.join(&config.collection.path),
+            4,
+            Default::default(),
+        )
+        .expect("open LanceDB");
+        store.flush().expect("flush");
+        drop(store);
 
-    let config =
-        Config::load(&root.path().join(".minsync/config.toml")).expect("load initialized config");
-    assert_eq!(config.lexical.language, "multilingual");
+        let output = Command::cargo_bin("minsync")
+            .expect("find minsync binary")
+            .current_dir(root.path())
+            .env("MINSYNC_SERVER", "off")
+            .args(["query", "w1", "--mode", "sparse"])
+            .output()
+            .expect("run sparse CLI");
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("not ready") && stderr.contains("minsync sync"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -100,7 +158,7 @@ fn uninitialized_commands_report_not_initialized() {
     let root = tempfile::tempdir().expect("create workspace");
 
     for args in [
-        vec!["query", "alpha", "--mode", "bm25"],
+        vec!["query", "alpha", "--mode", "sparse"],
         vec!["check"],
         vec!["verify"],
         vec!["watch"],
@@ -138,7 +196,7 @@ fn verify_failure_returns_nonzero_exit_code() {
     Command::cargo_bin("minsync")
         .expect("find minsync binary")
         .current_dir(root.path())
-        .args(["init"])
+        .args(["init", "--embedder", "tei:test/model"])
         .assert()
         .success();
 
@@ -172,7 +230,7 @@ fn verify_cli_reports_duplicate_vector_corruption_pairs() {
     Command::cargo_bin("minsync")
         .expect("find minsync binary")
         .current_dir(root.path())
-        .args(["init"])
+        .args(["init", "--embedder", "tei:test/model"])
         .assert()
         .success();
 
@@ -191,17 +249,18 @@ fn verify_cli_reports_duplicate_vector_corruption_pairs() {
         manifest_hash: "sha256:test".to_string(),
         chunk_schema_id: chunker.schema_id().to_string(),
         embedder_id: config.embedder.id.clone(),
+        embedder: None,
         collection_path: config.collection.path.clone(),
-        lexical_language: config.lexical.language.clone(),
+        sparse_id: None,
+        bm25_language: None,
     }
     .save(&minsync_dir.join("cursor.json"))
     .expect("save cursor");
 
-    let mut store = LanceDbStore::open_with_language(
+    let mut store = LanceDbStore::open_with_indexing(
         &minsync_dir.join(&config.collection.path),
         4,
         Default::default(),
-        &config.lexical.language,
     )
     .expect("open LanceDB");
     store
@@ -293,7 +352,7 @@ fn build_corrupt_verify_fixture_from_environment() {
     Command::cargo_bin("minsync")
         .expect("find minsync binary")
         .current_dir(&root)
-        .args(["init"])
+        .args(["init", "--embedder", "tei:test/model"])
         .assert()
         .success();
 
@@ -312,16 +371,17 @@ fn build_corrupt_verify_fixture_from_environment() {
         manifest_hash: "sha256:test".to_string(),
         chunk_schema_id: chunker.schema_id().to_string(),
         embedder_id: config.embedder.id.clone(),
+        embedder: None,
         collection_path: config.collection.path.clone(),
-        lexical_language: config.lexical.language.clone(),
+        sparse_id: None,
+        bm25_language: None,
     }
     .save(&minsync_dir.join("cursor.json"))
     .expect("save cursor");
-    let mut store = LanceDbStore::open_with_language(
+    let mut store = LanceDbStore::open_with_indexing(
         &minsync_dir.join(&config.collection.path),
         4,
         Default::default(),
-        &config.lexical.language,
     )
     .expect("open LanceDB");
     store

@@ -16,8 +16,6 @@ pub struct OpenAiEmbedder {
     model: String,
     api_key: String,
     batch_size: usize,
-    /// Current per-request input limit: starts at `batch_size` and only ever
-    /// shrinks, when the server answers 413/504/timeouts for a larger batch.
     batch_limit: AtomicUsize,
     max_concurrent: usize,
     retry: RetryPolicy,
@@ -51,9 +49,6 @@ struct EmbedData {
 
 impl OpenAiEmbedder {
     pub fn new(model: &str, api_key: &str, batch_size: usize) -> Self {
-        // Config stores the embedder id with a provider scheme (e.g.
-        // "openai:text-embedding-3-small"). Strip the leading "openai:" prefix
-        // so the actual OpenAI API model name is sent in the request.
         let model = model.strip_prefix("openai:").unwrap_or(model);
         Self {
             model: model.to_string(),
@@ -68,8 +63,6 @@ impl OpenAiEmbedder {
         }
     }
 
-    /// Cut inputs below `max_length` tokens (`None` keeps the model table's
-    /// documented default, or 8192 tokens for an unknown model).
     pub fn with_max_length(mut self, max_length: Option<usize>) -> Self {
         self.limit = InputLimit::for_model(&self.model, max_length);
         self
@@ -528,8 +521,6 @@ mod tests {
         );
     }
 
-    /// 200 with `[first byte]` per input, but `status` for any request with
-    /// more than `max_inputs` inputs.
     struct CeilingOpenAi {
         max_inputs: usize,
         status: u16,
@@ -583,7 +574,6 @@ mod tests {
                 .map(|text| vec![f32::from(text.as_bytes()[0])])
                 .collect();
             assert_eq!(embeddings, expected, "status {status}");
-            // 8 fails, 4 fails, then only requests of 2.
             assert_eq!(
                 server.received_requests().await.unwrap().len(),
                 6,
@@ -602,8 +592,6 @@ mod tests {
         assert!(error.to_string().contains("413"), "{error}");
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
-
-    // ---- issue #115: cut inputs below the model context -------------------
 
     fn sent_inputs(requests: &[wiremock::Request]) -> Vec<Vec<String>> {
         requests

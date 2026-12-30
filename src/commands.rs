@@ -1,22 +1,16 @@
-//! CLI command handlers. `main.rs` stays a thin binary: parse args, set up
-//! logging, dispatch here, and map errors to exit codes.
-
-use crate::cli::{Cli, Commands, OutputFormat, ProgressFormat, QueryMode};
+use crate::cli::{Cli, Commands, OutputFormat, ProgressFormat, QueryMode, Retrievers};
 use crate::error::MinSyncError;
 use crate::error::Result;
 use crate::sync::MinSync;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Exit code of a sync that completed but skipped files that failed to
-/// index (see `SyncResult.files_failed`). Hard failures keep their own codes
-/// (`MinSyncError::exit_code`).
 pub const EXIT_PARTIAL_SYNC: i32 = 6;
 
-/// Run a command and return the process exit code on success.
 pub async fn run(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<i32> {
     if let Commands::Sync {
         full,
+        reembed,
         dry_run,
         wait,
         wait_timeout,
@@ -36,6 +30,7 @@ pub async fn run(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<i32> {
             root,
             &minsync_dir,
             full,
+            reembed,
             dry_run,
             LockWait::from_flags(wait, wait_timeout),
             batch_size,
@@ -50,20 +45,28 @@ pub async fn run(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<i32> {
         host,
         port,
         idle_timeout,
+        model_idle_timeout,
+        media_idle_timeout,
         max_inputs,
         max_request_bytes,
         state_dir,
         embedder,
+        sparse,
+        multimodal,
     } = cli.command
     {
         let options = ServeArgs {
             host,
             port,
             idle_timeout,
+            model_idle_timeout,
+            media_idle_timeout,
             max_inputs,
             max_request_bytes,
             state_dir,
             embedder,
+            sparse,
+            multimodal,
         };
         return serve(&cli.format, &minsync_dir, options).await;
     }
@@ -78,13 +81,43 @@ async fn run_other(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<()> 
         Commands::Init {
             force,
             embedder,
-            chunker,
+            sparse,
+            no_bm25,
             language,
-        } => init(&cli.format, root, force, &embedder, &chunker, &language),
+            chunker,
+        } => init(
+            &cli.format,
+            root,
+            force,
+            &embedder,
+            &sparse,
+            !no_bm25,
+            &language,
+            &chunker,
+        ),
         Commands::Sync { .. } | Commands::Serve { .. } | Commands::Stage { .. } => {
             unreachable!("handled by run")
         }
-        Commands::Query { text, k, mode } => query(&cli.format, &minsync_dir, &text, k, mode).await,
+        Commands::Query {
+            text,
+            k,
+            vector,
+            sparse,
+            bm25,
+            mode,
+        } => {
+            query(
+                &cli.format,
+                &minsync_dir,
+                &text,
+                k,
+                mode,
+                vector,
+                sparse,
+                bm25,
+            )
+            .await
+        }
         Commands::Status => status(&cli.format, &minsync_dir).await,
         Commands::Optimize => optimize(&cli.format, &minsync_dir),
         Commands::Check => unreachable!("handled by run"),
@@ -107,19 +140,21 @@ async fn run_other(cli: Cli, root: PathBuf, minsync_dir: PathBuf) -> Result<()> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn init(
     format: &OutputFormat,
     root: PathBuf,
     force: bool,
     embedder: &str,
-    chunker: &str,
+    sparse: &str,
+    bm25_enabled: bool,
     language: &str,
+    chunker: &str,
 ) -> Result<()> {
+    let used_auto = embedder.eq_ignore_ascii_case("auto") || sparse.eq_ignore_ascii_case("auto");
+    let hw = crate::hardware::Hardware::probe();
     let ms = MinSync::new(root);
-    crate::tokenizer::validate_language(language)?;
-    let mut config = ms.init(force, embedder, chunker)?;
-    config.lexical.language = language.to_string();
-    config.save(&ms.minsync_dir().join("config.toml"))?;
+    let config = ms.init_with_options(force, embedder, sparse, bm25_enabled, language, chunker)?;
     match format {
         OutputFormat::Text => {
             println!("Initialized MinSync in .minsync/");
@@ -127,8 +162,25 @@ fn init(
             println!("  collection:  {}", config.collection.name);
             println!("  chunker:     {}", config.chunker.id);
             println!("  embedder:    {}", config.embedder.id);
+            println!("  sparse:      {}", config.sparse.id);
+            println!(
+                "  bm25:        {} (language: {})",
+                if config.bm25.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                config.bm25.language
+            );
             println!("  vectorstore: {}", config.vectorstore.id);
-            println!("  language:    {}", config.lexical.language);
+            if used_auto {
+                println!("  hardware:    {}", hw.summary());
+                println!(
+                    "  auto-select: {} ({})",
+                    hw.recommend().as_str(),
+                    hw.rationale()
+                );
+            }
         }
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&config)?);
@@ -137,11 +189,17 @@ fn init(
     Ok(())
 }
 
-/// Where `minsync sync` sends its machine-readable progress stream.
+pub(crate) fn optional_sparse_encoder(
+    config: &crate::config::Config,
+) -> Result<Option<std::sync::Arc<dyn crate::sparse::SparseEncoder>>> {
+    Ok(
+        crate::sparse::served::create_optional_sparse_encoder(&config.sparse)?
+            .map(std::sync::Arc::from),
+    )
+}
+
 struct ProgressOptions {
-    /// `--progress jsonl`: events go to stdout.
     stdout: bool,
-    /// `--progress-file`: events go to this file.
     file: Option<PathBuf>,
     heartbeat: std::time::Duration,
 }
@@ -171,17 +229,12 @@ impl ProgressOptions {
     }
 }
 
-/// Refuse a `--progress-file` that would clobber MinSync state (`.minsync/`,
-/// e.g. the resume log or cursor) or that would be indexed as a source file.
-/// Paths outside the workspace are always fine; paths inside it must be
-/// excluded by the root `.minsyncignore`. Runs before the file is truncated.
 fn check_progress_file_location(root: &std::path::Path, path: &std::path::Path) -> Result<()> {
     let Some(file_name) = path.file_name() else {
-        return Ok(()); // let File::create report the unusable path
+        return Ok(());
     };
     let absolute = root.join(path);
     let parent = absolute.parent().unwrap_or(root);
-    // Unresolvable parent: File::create reports the real error.
     let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize()) else {
         return Ok(());
     };
@@ -209,7 +262,6 @@ fn check_progress_file_location(root: &std::path::Path, path: &std::path::Path) 
     Ok(())
 }
 
-/// How `sync` waits for the workspace lock (`--wait` / `--wait-timeout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LockWait {
     wait: bool,
@@ -217,7 +269,6 @@ struct LockWait {
 }
 
 impl LockWait {
-    /// `--wait-timeout` implies `--wait`; `--wait` alone waits forever.
     fn from_flags(wait: bool, wait_timeout: Option<u64>) -> Self {
         Self {
             wait: wait || wait_timeout.is_some(),
@@ -226,8 +277,6 @@ impl LockWait {
     }
 }
 
-/// The `--format json` error object for errors with machine-readable
-/// details, or `None` to keep the plain stderr message only.
 pub fn json_error(error: &MinSyncError) -> Option<serde_json::Value> {
     match error {
         MinSyncError::LockFailed { holder } => Some(serde_json::json!({
@@ -247,13 +296,13 @@ async fn sync(
     root: PathBuf,
     minsync_dir: &std::path::Path,
     full: bool,
+    reembed: bool,
     dry_run: bool,
     lock_wait: LockWait,
     batch_size: Option<usize>,
     progress: ProgressOptions,
 ) -> Result<i32> {
     require_initialized(minsync_dir)?;
-    // Fail on an unusable progress sink before taking the lock or syncing.
     let reporter = progress.reporter(&root)?;
     let mut ms = MinSync::new(root.clone());
     if let Some(reporter) = &reporter {
@@ -268,24 +317,31 @@ async fn sync(
     if let Some(bs) = batch_size {
         config.embedder.batch_size = bs;
     }
+    let mut ms = ms;
+    if let Some(encoder) = optional_sparse_encoder(&config)? {
+        ms = ms.with_sparse_encoder(encoder);
+    }
     let chunker = crate::chunker::create_chunker(&config)?;
     let embedder = crate::embedder::create_embedder(&config)?;
-    let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
-    let mut store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
-
-    let result = ms
-        .sync_locked(
+    let result = if reembed {
+        ms.reembed_locked(chunker.as_ref(), embedder.as_ref(), dry_run)
+            .await?
+    } else {
+        if !dry_run {
+            crate::query::ensure_dense_matches(minsync_dir, &config)?;
+        }
+        let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
+        let mut store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
+        ms.sync_locked(
             chunker.as_ref(),
             embedder.as_ref(),
             store.as_mut(),
             full,
             dry_run,
         )
-        .await?;
+        .await?
+    };
 
-    // stdout carries the event stream when `--progress jsonl` is on, so the
-    // human summary moves to stderr and the final JSON result becomes the
-    // last, compact line (one JSON value per line). Otherwise unchanged.
     let events_on_stdout = progress.stdout;
     let mut out: Box<dyn std::io::Write> = if events_on_stdout {
         Box::new(std::io::stderr())
@@ -294,7 +350,31 @@ async fn sync(
     };
     match format {
         OutputFormat::Text => {
-            if result.already_up_to_date {
+            if let (true, Some(would)) = (result.dry_run, result.would_reembed) {
+                if let Some(probe) = &result.probe {
+                    writeln!(
+                        out,
+                        "Embedder probe OK: {} produces {}-dimensional vectors.",
+                        probe.model, probe.dimension
+                    )?;
+                }
+                if would == 0 {
+                    writeln!(
+                        out,
+                        "Nothing to rebuild: the index already matches [embedder]."
+                    )?;
+                } else if result.resuming {
+                    writeln!(
+                        out,
+                        "Dry run: an interrupted rebuild would continue; {would} chunks in the index would be re-embedded."
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "Dry run: {would} chunks would be re-embedded. Nothing was changed."
+                    )?;
+                }
+            } else if result.already_up_to_date {
                 writeln!(out, "Already up to date.")?;
             } else if result.dry_run {
                 writeln!(
@@ -320,6 +400,8 @@ async fn sync(
                 writeln!(out, "  embedding API calls: {}", result.embedding_api_calls)?;
                 writeln!(out, "  embedded texts:      {}", result.embedded_texts)?;
                 writeln!(out, "  embeddings reused:   {}", result.embeddings_reused)?;
+                writeln!(out, "  sparse encoded:      {}", result.sparse_encoded)?;
+                writeln!(out, "  sparse reused:       {}", result.sparse_reused)?;
                 writeln!(out, "  chunks truncated:    {}", result.chunks_truncated)?;
                 writeln!(out, "  scan errors:         {}", result.scan_errors.len())?;
                 writeln!(out, "  estimated tokens:    {}", result.estimated_tokens)?;
@@ -343,7 +425,6 @@ async fn sync(
         }
     }
     if matches!(format, OutputFormat::Text) {
-        // Entries already listed as skipped files above are not repeated.
         for error in result
             .scan_errors
             .iter()
@@ -358,43 +439,50 @@ async fn sync(
     Ok(if result.partial { EXIT_PARTIAL_SYNC } else { 0 })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query(
     format: &OutputFormat,
     minsync_dir: &std::path::Path,
     text: &str,
     k: usize,
     mode: Option<QueryMode>,
+    vector: Option<bool>,
+    sparse: Option<bool>,
+    bm25: Option<bool>,
 ) -> Result<()> {
     require_initialized(minsync_dir)?;
-    // No writer lock here: querying only reads. LanceDB gives snapshot
-    // isolation (the table pins the latest version at open time) and the
-    // read-only store never creates or migrates anything, so search stays
-    // available while a sync holds the lock. Results may lag the in-flight
-    // sync; they are always consistent.
     let config = crate::config::Config::load(&minsync_dir.join("config.toml"))?;
-    let mode = mode.unwrap_or(if config.is_lexical_only() {
-        QueryMode::Bm25
-    } else {
-        QueryMode::Vector
-    });
+    let retrievers = Retrievers::resolve(mode, vector, sparse, bm25, &config)?;
+    if retrievers.vector {
+        crate::query::ensure_dense_matches(minsync_dir, &config)?;
+    }
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
-    let store = crate::vectorstore::create_vectorstore_readonly(&config, &store_path)?;
-    let results = match mode {
-        QueryMode::Bm25 => crate::query::query_text(minsync_dir, text, k, store.as_ref(), None)?,
-        QueryMode::Vector | QueryMode::Hybrid => {
-            let embedder = crate::embedder::create_embedder(&config)?;
-            crate::query::query(
-                minsync_dir,
-                text,
-                k,
-                embedder.as_ref(),
-                store.as_ref(),
-                None,
-                mode,
-            )
-            .await?
-        }
+    let store = crate::vectorstore::create_vectorstore_readonly_with_dimension(
+        &config,
+        &store_path,
+        crate::embedder_identity::stored_dimension(minsync_dir, &config)?,
+    )?;
+    let embedder: Box<dyn crate::embedder::Embedder> = if retrievers.vector {
+        crate::embedder::create_embedder(&config)?
+    } else {
+        Box::new(crate::embedder::SparseOnlyEmbedder)
     };
+    let encoder = if retrievers.sparse {
+        optional_sparse_encoder(&config)?
+    } else {
+        None
+    };
+    let results = crate::query::query_with_retrievers(
+        minsync_dir,
+        text,
+        k,
+        embedder.as_ref(),
+        encoder.as_deref(),
+        store.as_ref(),
+        None,
+        retrievers,
+    )
+    .await?;
 
     match format {
         OutputFormat::Text => {
@@ -447,17 +535,15 @@ async fn status(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<
     Ok(())
 }
 
-/// `minsync optimize`: compact + re-index + prune only. Takes the writer
-/// lock (never races a sync) but embeds nothing and reads no source files,
-/// so it can repair a store too fragmented for `sync` to make progress.
 fn optimize(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<()> {
     require_initialized(minsync_dir)?;
     let _lock = crate::state::FileLock::acquire(&minsync_dir.join("lock"), false)?;
     let config = crate::config::Config::load(&minsync_dir.join("config.toml"))?;
+    crate::query::ensure_dense_matches(minsync_dir, &config)?;
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
     let mut store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
     let started = std::time::Instant::now();
-    store.flush()?;
+    store.optimize()?;
     let elapsed = started.elapsed().as_secs_f64();
     match format {
         OutputFormat::Text => println!("Optimized store in {elapsed:.2}s."),
@@ -469,10 +555,6 @@ fn optimize(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
-/// One materialization-stage session over stdin/stdout. Needs no initialized
-/// workspace: the stage keeps its own state under `state_dir`. Exit code: 0
-/// after `finish`, 3 when another run holds the stage lock, 1 when input ended
-/// before `finish` (the run stays resumable).
 fn stage(state_dir: &std::path::Path) -> Result<i32> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -484,10 +566,18 @@ async fn check(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<i
     let _lock = crate::state::FileLock::acquire(&minsync_dir.join("lock"), false)?;
     let config = crate::config::Config::load(&minsync_dir.join("config.toml"))?;
     let embedder = crate::embedder::create_embedder(&config)?;
+    let encoder = optional_sparse_encoder(&config)?;
+    crate::query::ensure_dense_matches(minsync_dir, &config)?;
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
     let store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
 
-    let result = crate::verify::check(minsync_dir, embedder.as_ref(), store.as_ref()).await?;
+    let result = crate::verify::check(
+        minsync_dir,
+        embedder.as_ref(),
+        encoder.as_deref(),
+        store.as_ref(),
+    )
+    .await?;
     match format {
         OutputFormat::Text => {
             println!("MinSync Health Check");
@@ -511,10 +601,7 @@ async fn check(format: &OutputFormat, minsync_dir: &std::path::Path) -> Result<i
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
-    // The report above is for a person or a host that reads it; the exit code is for the host that does not.
-    // `sync` already exits with these codes when the same stage fails, so a host maps them the same way.
-    // The reason goes to stderr as it is: `result.errors` already says which stage failed.
-    let failed = if !result.embedder_ok {
+    let failed = if !result.embedder_ok || !result.sparse_ok {
         Some(MinSyncError::Embedding(String::new()).exit_code())
     } else if !result.vectorstore_ok {
         Some(MinSyncError::VectorStore(String::new()).exit_code())
@@ -542,6 +629,7 @@ async fn verify(
     let _lock = crate::state::FileLock::acquire(&minsync_dir.join("lock"), false)?;
     let config = crate::config::Config::load(&minsync_dir.join("config.toml"))?;
     let chunker = crate::chunker::create_chunker(&config)?;
+    crate::query::ensure_dense_matches(minsync_dir, &config)?;
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
     let mut store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
     let sample_count = if all { None } else { Some(sample) };
@@ -572,6 +660,9 @@ async fn verify(
                             pair.chunk_ids.join(", "),
                             pair.paths.join(", ")
                         );
+                    }
+                    if result.embedding_integrity.truncated {
+                        println!("  ... more pairs not listed");
                     }
                     println!("Recommendation: run minsync sync --full");
                 }
@@ -606,6 +697,7 @@ async fn watch(
     } else {
         crate::embedder::create_embedder(&config)?
     };
+    crate::query::ensure_dense_matches(minsync_dir, &config)?;
     let store_path = crate::sync::collection_store_path(minsync_dir, &config.collection.path)?;
     let mut store = crate::vectorstore::create_vectorstore(&config, &store_path)?;
 
@@ -617,6 +709,7 @@ async fn watch(
         root,
         chunker.as_ref(),
         embedder.as_ref(),
+        optional_sparse_encoder(&config)?,
         store.as_mut(),
         debounce_ms,
         if watch_on_sync_error {
@@ -633,15 +726,36 @@ struct ServeArgs {
     host: String,
     port: u16,
     idle_timeout: u64,
+    model_idle_timeout: u64,
+    media_idle_timeout: u64,
     max_inputs: usize,
     max_request_bytes: usize,
     state_dir: Option<PathBuf>,
     embedder: Option<String>,
+    sparse: bool,
+    multimodal: bool,
 }
 
-/// Embedder settings `serve` runs with: the workspace config when present
-/// (its device/dtype/limits/prefixes), else defaults; `--embedder`
-/// overrides the id.
+fn serve_sparse_settings(
+    minsync_dir: &std::path::Path,
+    id: Option<String>,
+) -> Result<crate::config::SparseConfig> {
+    let config_path = minsync_dir.join("config.toml");
+    let mut settings = if config_path.exists() {
+        crate::config::Config::load(&config_path)?.sparse
+    } else {
+        crate::config::SparseConfig::default()
+    };
+    if let Some(id) = id {
+        settings.id = if id.contains(':') {
+            id
+        } else {
+            format!("native:{id}")
+        };
+    }
+    Ok(settings)
+}
+
 fn serve_settings(
     minsync_dir: &std::path::Path,
     embedder: Option<String>,
@@ -662,66 +776,184 @@ fn serve_settings(
     Ok(settings)
 }
 
+fn serve_multimodal_settings(
+    minsync_dir: &std::path::Path,
+    embedder: Option<String>,
+) -> Result<crate::config::EmbedderConfig> {
+    let config_path = minsync_dir.join("config.toml");
+    let mut settings = if config_path.exists() {
+        crate::config::Config::load(&config_path)?.embedder
+    } else {
+        let mut defaults = crate::config::Config::default_for("serve").embedder;
+        defaults.id = crate::config::EMBEDDINGGEMMA2_MULTIMODAL_ID.to_string();
+        defaults.query_prefix = Some(crate::config::EMBEDDINGGEMMA_QUERY_PREFIX.to_string());
+        defaults.passage_prefix = Some(crate::config::EMBEDDINGGEMMA_PASSAGE_PREFIX.to_string());
+        defaults
+    };
+    if let Some(id) = embedder {
+        settings.id = if id.contains(':') {
+            id
+        } else {
+            format!("native-multimodal:{id}")
+        };
+    } else if !settings.id.starts_with("native-multimodal:") && !settings.id.starts_with("native:")
+    {
+        settings.id = crate::config::EMBEDDINGGEMMA2_MULTIMODAL_ID.to_string();
+    }
+    Ok(settings)
+}
+
 async fn serve(
     format: &OutputFormat,
     minsync_dir: &std::path::Path,
     args: ServeArgs,
 ) -> Result<i32> {
     let host = crate::serve::parse_loopback_host(&args.host)?;
-    let settings = serve_settings(minsync_dir, args.embedder)?;
-    let instance = crate::serve::instance_key(&settings)?;
-    let engine = crate::embedder::native::NativeEmbedder::from_config(&settings)?;
+    let auto_multimodal = !args.sparse
+        && !args.multimodal
+        && args.embedder.as_deref().map_or_else(
+            || {
+                let config_path = minsync_dir.join("config.toml");
+                config_path.exists()
+                    && crate::config::Config::load(&config_path)
+                        .map(|c| c.embedder.id.starts_with("native-multimodal:"))
+                        .unwrap_or(false)
+            },
+            |id| id.starts_with("native-multimodal:"),
+        );
+    let multimodal = args.multimodal || auto_multimodal;
+    let kind = if args.sparse {
+        crate::serve::EngineKind::Sparse
+    } else if multimodal {
+        crate::serve::EngineKind::Multimodal
+    } else {
+        crate::serve::EngineKind::Dense
+    };
+    let (instance, query_prefix, passage_prefix, model, max_length, device, dtype) = if args.sparse
+    {
+        let settings = serve_sparse_settings(minsync_dir, args.embedder.clone())?;
+        (
+            crate::serve::sparse_instance_key(&settings)?,
+            settings.query_prefix.clone(),
+            settings.passage_prefix.clone(),
+            crate::embedder::native::parse_native_model_id(&settings.id)?.to_string(),
+            settings
+                .max_length
+                .unwrap_or(crate::config::DEFAULT_SPARSE_MAX_LENGTH),
+            settings.device.clone(),
+            settings.dtype.clone(),
+        )
+    } else if multimodal {
+        let settings = serve_multimodal_settings(minsync_dir, args.embedder.clone())?;
+        (
+            crate::serve::multimodal_instance_key(&settings)?,
+            settings.query_prefix.clone(),
+            settings.passage_prefix.clone(),
+            crate::embedder::multimodal::parse_multimodal_model_id(&settings.id)?.to_string(),
+            settings
+                .max_length
+                .unwrap_or(crate::embedder::multimodal::DEFAULT_MULTIMODAL_MAX_LENGTH),
+            settings.device.clone(),
+            settings.dtype.clone(),
+        )
+    } else {
+        let settings = serve_settings(minsync_dir, args.embedder.clone())?;
+        (
+            crate::serve::instance_key(&settings)?,
+            settings.query_prefix.clone(),
+            settings.passage_prefix.clone(),
+            crate::embedder::native::parse_native_model_id(&settings.id)?.to_string(),
+            settings
+                .max_length
+                .unwrap_or(crate::embedder::native::DEFAULT_MAX_LENGTH),
+            settings.device.clone(),
+            settings.dtype.clone(),
+        )
+    };
+    if let Some(found) = crate::serve::find_adoptable(
+        &crate::serve::serve_root(),
+        &model,
+        kind,
+        max_length,
+        device.as_deref(),
+        dtype.as_deref(),
+    )
+    .await
+    {
+        print_event(format, "adopted", &found.health, &found.state_dir)?;
+        return Ok(0);
+    }
     let options = crate::serve::ServeOptions {
         host,
         port: args.port,
-        idle_timeout: (args.idle_timeout > 0)
-            .then(|| std::time::Duration::from_secs(args.idle_timeout)),
+        idle_timeout: crate::serve::idle_timeout_from_seconds(args.idle_timeout),
+        model_idle_timeout: crate::serve::idle_timeout_from_seconds(args.model_idle_timeout),
+        media_idle_timeout: crate::serve::idle_timeout_from_seconds(args.media_idle_timeout),
         max_inputs: args.max_inputs.max(1),
         max_request_bytes: args.max_request_bytes.max(1),
         state_dir: args
             .state_dir
+            .clone()
             .unwrap_or_else(|| crate::serve::default_state_dir(&instance)),
         instance,
-        query_prefix: settings.query_prefix.clone(),
-        passage_prefix: settings.passage_prefix.clone(),
+        query_prefix,
+        passage_prefix,
     };
     let state_dir = options.state_dir.clone();
-    let print = |event: &str, health: &crate::serve::Health| -> Result<()> {
-        match format {
-            OutputFormat::Json => {
-                let mut value = serde_json::to_value(health)?;
-                value["event"] = serde_json::Value::from(event);
-                value["state_dir"] = serde_json::Value::from(state_dir.display().to_string());
-                println!("{}", serde_json::to_string(&value)?);
-            }
-            OutputFormat::Text => println!(
-                "{event}: {} on {} ({} dims, {}, {}, pid {}); state {}",
-                health.model_id,
-                health.url,
-                health.dimension,
-                health.device,
-                health.dtype,
-                health.pid,
-                state_dir.display()
-            ),
-        }
-        std::io::stdout().flush()?;
-        Ok(())
+    let started = if args.sparse {
+        let settings = serve_sparse_settings(minsync_dir, args.embedder)?;
+        let engine = crate::sparse::native::NativeSparseEncoder::from_config(&settings)?;
+        crate::serve::start_sparse(engine.into_engine(), options).await?
+    } else if multimodal {
+        let settings = serve_multimodal_settings(minsync_dir, args.embedder)?;
+        let engine = crate::embedder::multimodal::NativeMultimodalEmbedder::from_config(&settings)?;
+        crate::serve::start_multimodal(engine.into_engine(), options).await?
+    } else {
+        let settings = serve_settings(minsync_dir, args.embedder)?;
+        let engine = crate::embedder::native::NativeEmbedder::from_config(&settings)?;
+        crate::serve::start(engine.into_engine(), options).await?
     };
-    let server = match crate::serve::start(std::sync::Arc::new(engine), options).await? {
+    let server = match started {
         crate::serve::Started::Adopted(health) => {
-            print("adopted", &health)?;
+            print_event(format, "adopted", &health, &state_dir)?;
             return Ok(0);
         }
         crate::serve::Started::Serving(server) => server,
     };
-    print("serving", server.health())?;
+    print_event(format, "serving", &server.health(), &state_dir)?;
     let reason = server.run_until(shutdown_signal()).await?;
     tracing::info!(reason = reason.as_str(), "minsync serve stopped");
     Ok(reason.exit_code())
 }
 
-/// SIGTERM or Ctrl-C.
+fn print_event(
+    format: &OutputFormat,
+    event: &str,
+    health: &crate::serve::Health,
+    state_dir: &std::path::Path,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => {
+            let mut value = serde_json::to_value(health)?;
+            value["event"] = serde_json::Value::from(event);
+            value["state_dir"] = serde_json::Value::from(state_dir.display().to_string());
+            println!("{}", serde_json::to_string(&value)?);
+        }
+        OutputFormat::Text => println!(
+            "{event}: {} on {} ({} dims, {}, {}, pid {}); state {}",
+            health.model_id,
+            health.url,
+            health.dimension,
+            health.device,
+            health.dtype,
+            health.pid,
+            state_dir.display()
+        ),
+    }
+    std::io::stdout().flush()?;
+    Ok(())
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

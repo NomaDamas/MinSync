@@ -1,10 +1,6 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Who holds the workspace lock, as recorded in `.minsync/lock`.
-///
-/// Every field is optional: a lock file written by an older MinSync holds
-/// only a bare pid, and a file that is empty or unreadable yields nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockHolder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,16 +42,21 @@ pub enum MinSyncError {
     #[error("already initialized — use --force to reinitialize")]
     AlreadyInitialized,
 
-    /// The workspace lock is held by another process. `holder` is what that
-    /// process recorded in the lock file, when it could be read.
     #[error("another sync is in progress{}", lock_holder_suffix(.holder))]
     LockFailed { holder: Option<LockHolder> },
 
-    #[error("schema/embedder mismatch — run sync with --full")]
-    SchemaMismatch,
+    #[error(
+        "the embedder changed since this index was built ({why}) — run `minsync sync --reembed` \
+         to rebuild every vector with the configured embedder (stored chunk text and sparse \
+         vectors are reused, no file is re-read), or restore the previous [embedder] settings"
+    )]
+    EmbedderChanged { why: String },
 
     #[error("never synced — run `minsync sync --full` first")]
     NeverSynced,
+
+    #[error("sparse index is not ready: {0} — run `minsync sync`")]
+    SparseNotReady(String),
 
     #[error("query text is required")]
     EmptyQuery,
@@ -90,8 +91,6 @@ pub enum MinSyncError {
     #[error("{0}")]
     Other(String),
 
-    /// A refusal by the incremental core or the materialization protocol,
-    /// with a stable machine-readable `code` (see `incremental::stage`).
     #[error("{message}")]
     Stage { code: &'static str, message: String },
 }
@@ -110,12 +109,29 @@ impl MinSyncError {
             Self::VectorStore(_) => 4,
             Self::Embedding(_) => 5,
             Self::Timeout(_) => 7,
+            Self::EmbedderChanged { .. } => 8,
             _ => 1,
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, MinSyncError>;
+
+impl From<inl_core::InlError> for MinSyncError {
+    fn from(error: inl_core::InlError) -> Self {
+        use inl_core::InlError;
+        match error {
+            InlError::Config(message) => Self::Config(message),
+            InlError::Timeout(message) => Self::Timeout(message),
+            InlError::Inference(message) | InlError::InvalidInput(message) => {
+                Self::Embedding(message)
+            }
+            InlError::Io(error) => Self::Io(error),
+            InlError::Json(error) => Self::Json(error),
+            InlError::Other(message) => Self::Other(message),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -133,5 +149,31 @@ mod tests {
         ] {
             assert_ne!(other, 7);
         }
+    }
+
+    #[test]
+    fn inference_errors_keep_their_class_and_exit_code() {
+        use inl_core::InlError;
+        let timeout = MinSyncError::from(InlError::Timeout("pass stuck".into()));
+        assert!(matches!(timeout, MinSyncError::Timeout(ref m) if m.contains("pass stuck")));
+        assert_eq!(timeout.exit_code(), 7);
+
+        let config = MinSyncError::from(InlError::Config("bad device".into()));
+        assert!(matches!(config, MinSyncError::Config(ref m) if m == "bad device"));
+        assert_eq!(config.exit_code(), 1);
+
+        for inference in [
+            InlError::Inference("load failed".into()),
+            InlError::InvalidInput("too long".into()),
+        ] {
+            let mapped = MinSyncError::from(inference);
+            assert!(matches!(mapped, MinSyncError::Embedding(_)), "{mapped:?}");
+            assert_eq!(mapped.exit_code(), 5);
+        }
+
+        let io = MinSyncError::from(InlError::Io(std::io::Error::other("disk")));
+        assert!(matches!(io, MinSyncError::Io(_)));
+        let other = MinSyncError::from(InlError::Other("misc".into()));
+        assert!(matches!(other, MinSyncError::Other(ref m) if m == "misc"));
     }
 }
