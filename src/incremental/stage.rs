@@ -33,7 +33,15 @@ pub struct StageSpec {
     pub wait: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Deserialize)]
+pub(super) struct CommitRequest {
+    pub key: String,
+    pub version: String,
+    pub fingerprint: Option<String>,
+    pub output: OutputClaim,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct OutputClaim {
     pub path: String,
     pub size: Option<u64>,
@@ -441,6 +449,75 @@ impl StageRun {
         fingerprint: Option<&str>,
         claim: &OutputClaim,
     ) -> Result<OutputRef> {
+        let output = self.prepare_output(key, version, fingerprint, claim)?;
+        self.record_output(key, version, output)
+    }
+
+    pub(super) fn commit_many(&mut self, items: &[CommitRequest]) -> Result<Vec<OutputRef>> {
+        if items.is_empty() || items.len() > 8 {
+            return Err(MinSyncError::stage(
+                "invalid_request",
+                "expected one to eight commits",
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        if items.iter().any(|item| {
+            !paths.insert(&item.output.path)
+                || self
+                    .owners
+                    .get(&item.output.path)
+                    .is_some_and(|owner| owner != &item.key)
+        }) {
+            return items
+                .iter()
+                .map(|item| {
+                    self.commit(
+                        &item.key,
+                        &item.version,
+                        item.fingerprint.as_deref(),
+                        &item.output,
+                    )
+                })
+                .collect();
+        }
+        let stage = &*self;
+        let prepared = std::thread::scope(|scope| -> std::io::Result<_> {
+            let jobs = items
+                .iter()
+                .map(|item| {
+                    let prepare = move || {
+                        stage.prepare_output(
+                            &item.key,
+                            &item.version,
+                            item.fingerprint.as_deref(),
+                            &item.output,
+                        )
+                    };
+                    std::thread::Builder::new().spawn_scoped(scope, prepare)
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok(jobs
+                .into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Vec<_>>())
+        })?;
+        items
+            .iter()
+            .zip(prepared)
+            .map(|(item, output)| self.record_output(&item.key, &item.version, output?))
+            .collect()
+    }
+
+    fn prepare_output(
+        &self,
+        key: &str,
+        version: &str,
+        fingerprint: Option<&str>,
+        claim: &OutputClaim,
+    ) -> Result<OutputRef> {
         self.check_item(key, version, fingerprint)?;
         validate_output_path(&claim.path)?;
         if self
@@ -507,6 +584,10 @@ impl StageRun {
             ));
         }
 
+        Ok(output)
+    }
+
+    fn record_output(&mut self, key: &str, version: &str, output: OutputRef) -> Result<OutputRef> {
         let record = Record::committed(key, version, Some(output.clone()));
         self.journal.append(std::slice::from_ref(&record))?;
         if let Some(previous) = completion(&self.snapshot, &self.ledger, key)
